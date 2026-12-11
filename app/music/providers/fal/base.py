@@ -91,6 +91,7 @@ class FalProvider(Protocol):
         *,
         prompt: str,
         language: str = "en",
+        llm_model: str | None = None,
     ) -> str:
         """Превращает пользовательский тема-промт в готовый текст песни через
         LLM (fal-ai/any-llm). Возвращает чистый текст без preamble/markdown.

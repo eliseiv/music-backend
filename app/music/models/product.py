@@ -37,6 +37,8 @@ class TokenProduct(Base, TimestampMixin):
         default=uuid.uuid4,
     )
     code: Mapped[str] = mapped_column(String(64), nullable=False)
+    # Название для CRM; у засеянных продуктов пусто → показывается `code`.
+    name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     platform: Mapped[BillingPlatform] = mapped_column(
         SAEnum(BillingPlatform, name="billing_platform", native_enum=True),
         nullable=False,
@@ -47,6 +49,11 @@ class TokenProduct(Base, TimestampMixin):
     currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
     active: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    # true → продукт скрыт из каталога /v1/tokens/products, но покупки и
+    # продления по нему по-прежнему начисляют токены.
+    archived: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
     )
     # true → продукт-подписка (даёт токены за период). НЕ показывается в
     # каталоге токен-паков /v1/tokens/products, но участвует в резолве

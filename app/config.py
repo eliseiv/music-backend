@@ -30,6 +30,11 @@ class Settings(BaseSettings):
     DB_ECHO: bool = False
 
     API_KEY: str | None = None
+    # CRM Admin API (/v1/admin, заголовок X-Admin-Key). Пусто → все запросы 401.
+    ADMIN_API_KEY: str | None = None
+    # base64 от 32 случайных байт: шифрование креденшлов, записанных из CRM.
+    # Пусто или некорректно → запись креденшлов отклоняется, чтение работает.
+    KMS_LOCAL_MASTER_KEY: SecretStr = SecretStr("")
 
     RATE_LIMIT_PER_MINUTE: int = 0
     RATE_LIMIT_BURST: int = 60
@@ -47,6 +52,13 @@ class Settings(BaseSettings):
     FAL_SPEECH_MODEL: str = "fal-ai/minimax/speech-02-turbo"
     # lyrics via fal-ai/any-llm; claude-3-5-haiku currently 404 on fal
     FAL_LLM_MODEL: str = "google/gemini-2.5-flash-lite"
+
+    # Учёт себестоимости вызовов fal. FAL_BILLING_API_KEY — ключ с правом
+    # billing:usage:read (пресет BILLING/FULL); пусто → используется ключ генерации.
+    FAL_PLATFORM_BASE_URL: str = "https://api.fal.ai/v1"
+    FAL_BILLING_API_KEY: SecretStr = SecretStr("")
+    # Пауза между проходами сверки себестоимости; 0 = выкл.
+    PROVIDER_COST_SETTLE_INTERVAL_SECONDS: int = 60
 
     ADAPTY_WEBHOOK_SECRET: SecretStr = SecretStr("")
     RF_BILLING_WEBHOOK_SECRET: SecretStr = SecretStr("")
@@ -67,7 +79,7 @@ class Settings(BaseSettings):
     MUSIC_POLL_INTERVAL_SECONDS: int = 10
     MUSIC_POLL_ENABLED: bool = True
 
-    @field_validator("API_KEY", mode="before")
+    @field_validator("API_KEY", "ADMIN_API_KEY", mode="before")
     @classmethod
     def _empty_str_to_none(cls, v: object) -> object:
         if isinstance(v, str) and v.strip() == "":

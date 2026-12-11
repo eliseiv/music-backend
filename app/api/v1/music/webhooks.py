@@ -10,6 +10,7 @@ from app.api.errors import WebhookPayloadInvalid
 from app.api.v1.music._common import MUSIC_ERROR_RESPONSES
 from app.config import Settings
 from app.deps import (
+    fal_configured,
     get_pricing_service,
     get_sessionmaker,
     get_settings_dep,
@@ -32,11 +33,11 @@ logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Webhooks"])
 
 
-def _get_fal_provider(request: Request) -> FalProvider:
+async def _get_fal_provider(request: Request) -> FalProvider:
     from fastapi import HTTPException
 
     provider = getattr(request.app.state, "fal_provider", None)
-    if provider is None:
+    if provider is None or not await fal_configured(provider):
         raise HTTPException(
             status_code=503,
             detail="fal provider is not configured (set FAL_API_KEY in .env)",
@@ -144,6 +145,20 @@ def _get_billing_service(
         "`{\"status\": \"duplicate\"}`).\n\n"
         "**Атомарность:** user, subscription_state, wallet, ledger и "
         "processed_webhooks применяются в одной транзакции."
+    ),
+    responses={
+        k: v
+        for k, v in MUSIC_ERROR_RESPONSES.items()
+        if k in {400, 401}
+    },
+)
+@router.post(
+    "/billing/adapty/webhook",
+    status_code=status.HTTP_200_OK,
+    summary="Webhook от Adapty (путь по соглашению Broad CRM)",
+    description=(
+        "Алиас `POST /v1/webhooks/billing/adapty`: тот же обработчик, та же "
+        "авторизация (`ADAPTY_WEBHOOK_SECRET` в `Authorization`)."
     ),
     responses={
         k: v

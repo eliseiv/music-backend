@@ -16,6 +16,7 @@ from app.api.errors import (
     TrackNotFound,
 )
 from app.config import Settings
+from app.crm import runtime
 from app.music.enums import JobStage, JobStatus
 from app.music.models import Beat, Job, JobStageLog, Track
 from app.music.providers.fal.base import FalProvider, FalWebhookEvent
@@ -54,6 +55,7 @@ class GenerationService:
         self._gate = gate
         self._settings = settings
         self._pipeline = Pipeline(sessionmaker, fal, wallet, pricing, settings)
+        self._runtime = runtime.RuntimeSettings(sessionmaker, settings)
 
     async def create_job(
         self,
@@ -97,7 +99,7 @@ class GenerationService:
         await validate_urls_reachable(
             urls,
             timeout_seconds=self._settings.MUSIC_URL_CHECK_TIMEOUT_SECONDS,
-            enabled=self._settings.MUSIC_URL_CHECK_ENABLED,
+            enabled=await self._runtime.get(runtime.MUSIC_URL_CHECK_ENABLED),
         )
 
         # 5. Pricing

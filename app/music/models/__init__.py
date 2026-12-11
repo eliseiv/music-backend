@@ -1,4 +1,11 @@
 from app.music.models.beat import Beat
+from app.music.models.crm import (
+    BillingPayment,
+    CrmChange,
+    CrmSetting,
+    InstanceCredential,
+    ProviderCall,
+)
 from app.music.models.job import Job
 from app.music.models.ledger import TokenLedgerEntry
 from app.music.models.pricing import PricingRule
@@ -24,4 +31,9 @@ __all__ = [
     "SubscriptionState",
     "PricingRule",
     "ProcessedWebhook",
+    "BillingPayment",
+    "CrmChange",
+    "CrmSetting",
+    "InstanceCredential",
+    "ProviderCall",
 ]

@@ -21,6 +21,7 @@ dependencies = [
     "anyio>=4.4",
     "python-multipart>=0.0.9",
     "mutagen>=1.47",
+    "cryptography>=43.0",
 ]
 
 [project.optional-dependencies]

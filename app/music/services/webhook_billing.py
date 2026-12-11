@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import logging
+from decimal import Decimal, InvalidOperation
+from typing import Any
 
+from sqlalchemy import func
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.music.enums import (
@@ -12,7 +16,7 @@ from app.music.enums import (
     TokenLedgerKind,
     WebhookProvider,
 )
-from app.music.models import TokenProduct
+from app.music.models import BillingPayment, TokenProduct
 from app.music.providers.billing.base import NormalizedBillingEvent
 from app.music.repositories.products import TokenProductsRepository
 from app.music.repositories.subscriptions import SubscriptionsRepository
@@ -82,6 +86,7 @@ class BillingWebhookService:
                 await session.flush()
 
                 await self._apply_wallet_effects(session, user_id, event)
+                await _record_payment(session, user_id, event)
 
                 # mark applied внутри той же транзакции
                 await WebhooksRepository(session).mark_applied(
@@ -203,7 +208,11 @@ class BillingWebhookService:
             else BillingProvider.rustore
         )
         state.provider = provider
-        if event.product_external_id:
+        # Разовая покупка и возврат план подписки не меняют.
+        if event.product_external_id and event.kind not in {
+            BillingEventKind.one_time_purchase,
+            BillingEventKind.refund,
+        }:
             state.product_external_id = event.product_external_id
 
         if event.kind == BillingEventKind.subscription_purchased:
@@ -231,3 +240,95 @@ def _max_dt(a, b):
     if b is None:
         return a
     return a if a >= b else b
+
+
+# События Adapty, которые означают списание денег. Прочие события с активным
+# доступом (access_level_updated, trial_started, …) платежом не являются.
+_ADAPTY_PAYMENT_EVENTS = frozenset(
+    {
+        "subscription_started",
+        "subscription_initial_purchase",
+        "subscription_renewed",
+        "trial_converted",
+        "non_subscription_purchase",
+    }
+)
+
+
+def _event_field(raw: dict[str, Any], key: str) -> Any:
+    props = raw.get("event_properties")
+    if isinstance(props, dict) and props.get(key) is not None:
+        return props[key]
+    return raw.get(key)
+
+
+def _usd(value: Any) -> Decimal | None:
+    if isinstance(value, bool) or not isinstance(value, int | float | str):
+        return None
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return amount if amount.is_finite() else None
+
+
+def payment_of(
+    event: NormalizedBillingEvent,
+) -> tuple[str, Decimal | None, str] | None:
+    """(kind, amount_usd, ref_key) платежа события или None, если денег не было.
+
+    Сумма — `price_usd` события Adapty («amount charged … before the Apple/Google
+    cut, in USD»); без неё сумма остаётся неизвестной (NULL), а не нулём.
+    """
+    event_type = str(event.raw.get("event_type") or "").lower()
+    price = _usd(_event_field(event.raw, "price_usd"))
+    if event.kind == BillingEventKind.refund:
+        kind = "refund"
+        if price is not None:
+            price = -abs(price)
+    elif event.kind == BillingEventKind.one_time_purchase:
+        kind = "one_time"
+    elif event.kind in {
+        BillingEventKind.subscription_purchased,
+        BillingEventKind.subscription_renewed,
+    }:
+        if (
+            event.provider == BillingProvider.adapty
+            and event_type not in _ADAPTY_PAYMENT_EVENTS
+            and not (price is not None and price > 0)
+        ):
+            return None
+        kind = "subscription"
+    else:
+        return None
+    transaction_id = _event_field(event.raw, "transaction_id")
+    ref = f"tx:{transaction_id}:{kind}" if transaction_id else f"event:{event.event_id}"
+    return kind, price, f"{event.provider.value}:{ref}"[:255]
+
+
+async def _record_payment(
+    session: AsyncSession, user_id, event: NormalizedBillingEvent
+) -> None:
+    payment = payment_of(event)
+    if payment is None:
+        return
+    kind, amount, ref_key = payment
+    insert = pg_insert(BillingPayment).values(
+        user_id=user_id,
+        provider=event.provider.value,
+        kind=kind,
+        product_external_id=event.product_external_id,
+        ref_key=ref_key,
+        amount_usd=amount,
+        occurred_at=event.occurred_at,
+    )
+    await session.execute(
+        insert.on_conflict_do_update(
+            index_elements=[BillingPayment.ref_key],
+            set_={
+                "amount_usd": func.coalesce(
+                    BillingPayment.amount_usd, insert.excluded.amount_usd
+                )
+            },
+        )
+    )

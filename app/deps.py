@@ -55,6 +55,12 @@ def get_sessionmaker(request: Request) -> async_sessionmaker[AsyncSession]:
     return sm
 
 
+async def fal_configured(provider: object) -> bool:
+    """Есть ли у провайдера действующий ключ fal (оверлей CRM поверх .env)."""
+    check = getattr(provider, "is_configured", None)
+    return True if check is None else bool(await check())
+
+
 # --- Music module deps ---
 
 

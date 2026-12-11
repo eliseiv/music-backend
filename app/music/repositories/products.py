@@ -26,6 +26,7 @@ class TokenProductsRepository:
             select(TokenProduct)
             .where(
                 TokenProduct.active.is_(True),
+                TokenProduct.archived.is_(False),
                 TokenProduct.is_subscription.is_(False),
             )
             .order_by(TokenProduct.token_amount)

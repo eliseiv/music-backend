@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -10,6 +11,7 @@ from app.api.errors import register_exception_handlers
 from app.api.v1.router import api_v1_router
 from app.auth.api_keys import ApiKeyResolver
 from app.config import Settings, get_settings
+from app.crm.credentials import FAL_KEY_CREDENTIAL, CredentialService
 from app.db.session import build_engine, build_sessionmaker
 from app.logging_config import setup_logging
 from app.middleware.rate_limit import RateLimitMiddleware
@@ -19,6 +21,10 @@ from app.music.providers.fal.stub import StubFalProvider
 from app.music.services.pipeline import Pipeline
 from app.music.services.poller import FalPoller
 from app.music.services.pricing_service import PricingService
+from app.music.services.provider_costs import (
+    ProviderCallRecorder,
+    ProviderCostSettler,
+)
 from app.music.services.recovery import recover_orphan_jobs, report_received_webhooks
 from app.music.services.wallet_service import WalletService
 
@@ -36,9 +42,9 @@ def _default_fal_factory(settings: Settings):
     key = settings.FAL_API_KEY.get_secret_value()
     if not key:
         logger.warning(
-            "FAL_API_KEY is not configured; music-generation endpoints will 503"
+            "FAL_API_KEY is not configured; music-generation endpoints will 503 "
+            "until a key is set in .env or from CRM"
         )
-        return None
     return FalAiProvider(
         api_key=key,
         base_url=settings.FAL_BASE_URL,
@@ -48,6 +54,8 @@ def _default_fal_factory(settings: Settings):
         llm_model=settings.FAL_LLM_MODEL,
         webhook_secret=settings.FAL_WEBHOOK_SECRET.get_secret_value(),
         timeout_seconds=settings.FAL_HTTP_TIMEOUT_SECONDS,
+        platform_base_url=settings.FAL_PLATFORM_BASE_URL,
+        billing_api_key=settings.FAL_BILLING_API_KEY.get_secret_value(),
     )
 
 
@@ -74,8 +82,17 @@ def create_app(
             if sessionmaker is not None:
                 app.state.sessionmaker = sessionmaker
 
+        credentials = CredentialService(app.state.sessionmaker, settings)
+        app.state.credential_service = credentials
+
         fal = (fal_factory or _default_fal_factory)(settings)
         app.state.fal_provider = fal
+        if hasattr(fal, "bind"):
+            # Ключ fal читается при каждом вызове: запись из CRM действует без рестарта.
+            fal.bind(
+                key_resolver=lambda: credentials.effective(FAL_KEY_CREDENTIAL),
+                recorder=ProviderCallRecorder(app.state.sessionmaker),
+            )
 
         try:
             recovered = await recover_orphan_jobs(
@@ -115,9 +132,28 @@ def create_app(
             poller.start()
             app.state.poller = poller
 
+        # Сверка себестоимости вызовов fal: исход вызовов без вебхука/поллера и
+        # сумма из биллинга fal.
+        settler_task = None
+        if settings.PROVIDER_COST_SETTLE_INTERVAL_SECONDS > 0 and hasattr(
+            fal, "billed_costs"
+        ):
+            settler_task = asyncio.create_task(
+                ProviderCostSettler(app.state.sessionmaker, fal).run_forever(
+                    float(settings.PROVIDER_COST_SETTLE_INTERVAL_SECONDS)
+                ),
+                name="provider-cost-settler",
+            )
+
         try:
             yield
         finally:
+            if settler_task is not None:
+                settler_task.cancel()
+                try:
+                    await settler_task
+                except (asyncio.CancelledError, Exception):
+                    pass
             if poller is not None:
                 try:
                     await poller.stop()

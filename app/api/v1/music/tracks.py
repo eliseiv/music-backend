@@ -10,6 +10,7 @@ from app.api.errors import TrackNotFound
 from app.api.v1.music._common import MUSIC_ERROR_RESPONSES
 from app.config import Settings
 from app.deps import (
+    fal_configured,
     get_music_user,
     get_pricing_service,
     get_sessionmaker,
@@ -34,9 +35,9 @@ from app.music.services.wallet_service import WalletService
 router = APIRouter(tags=["Генерация треков"])
 
 
-def _get_fal_provider(request: Request) -> FalProvider:
+async def _get_fal_provider(request: Request) -> FalProvider:
     provider = getattr(request.app.state, "fal_provider", None)
-    if provider is None:
+    if provider is None or not await fal_configured(provider):
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="fal provider is not configured (set FAL_API_KEY in .env)",

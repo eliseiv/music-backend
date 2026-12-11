@@ -8,12 +8,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.api.errors import FalProviderError, FalTimeout
 from app.config import Settings
+from app.crm import runtime
 from app.music.enums import JobStage, JobStatus
 from app.music.models import Beat, Job
 from app.music.providers.fal.base import FalProvider, FalSubmitResult
 from app.music.repositories.jobs import JobsRepository
 from app.music.repositories.tracks import TracksRepository
 from app.music.services.pricing_service import PricingService
+from app.music.services.provider_costs import ProviderCallRecorder, usage_scope
 from app.music.services.wallet_service import WalletService
 from app.music.tags import pitch_semitones, pitch_vocal_hint
 
@@ -42,6 +44,8 @@ class Pipeline:
         self._wallet = wallet
         self._pricing = pricing
         self._settings = settings
+        self._runtime = runtime.RuntimeSettings(sessionmaker, settings)
+        self._usage = ProviderCallRecorder(sessionmaker)
 
     # ------- entry point: вызывается из generation_service.create_job -------
 
@@ -53,14 +57,15 @@ class Pipeline:
         """
         job, beat = await self._load_job_and_beat(job_id)
 
-        # 1. prepare_prompt (inline)
-        await self._record_stage(job_id, JobStage.prepare_prompt, "succeeded")
+        with usage_scope(job_id=job_id, user_id=job.user_id):
+            # 1. prepare_prompt (inline)
+            await self._record_stage(job_id, JobStage.prepare_prompt, "succeeded")
 
-        # 2. lyrics — LLM-генерация текста из lyrics_prompt (если есть)
-        generated_lyrics = await self._maybe_generate_lyrics(job, job_id)
+            # 2. lyrics — LLM-генерация текста из lyrics_prompt (если есть)
+            generated_lyrics = await self._maybe_generate_lyrics(job, job_id)
 
-        # 3. music_generation (async fal)
-        await self._submit_music_generation(job, beat, lyrics=generated_lyrics)
+            # 3. music_generation (async fal)
+            await self._submit_music_generation(job, beat, lyrics=generated_lyrics)
         return JobStage.music_generation
 
     async def _maybe_generate_lyrics(
@@ -77,7 +82,9 @@ class Pipeline:
         language = (payload.get("language") or "en")
         try:
             lyrics = await self._fal.generate_lyrics(
-                prompt=theme, language=language
+                prompt=theme,
+                language=language,
+                llm_model=await self._runtime.get(runtime.FAL_LLM_MODEL),
             )
         except (FalProviderError, FalTimeout) as exc:
             logger.warning(
@@ -122,7 +129,27 @@ class Pipeline:
         как succeeded и решает, что делать дальше.
         """
         job, _ = await self._load_job_and_beat(job_id)
+        with usage_scope(job_id=job_id, user_id=job.user_id):
+            await self._advance(
+                job,
+                completed_stage=completed_stage,
+                audio_url=audio_url,
+                duration_seconds=duration_seconds,
+                stems=stems,
+                event_id=event_id,
+            )
 
+    async def _advance(
+        self,
+        job: Job,
+        *,
+        completed_stage: JobStage,
+        audio_url: str | None,
+        duration_seconds: float | None,
+        stems: dict[str, Any] | None,
+        event_id: str,
+    ) -> None:
+        job_id = job.id
         # Защита от reorder: webhook относится к не-текущей стадии
         if job.current_stage is not None and job.current_stage != completed_stage:
             logger.warning(
@@ -134,6 +161,13 @@ class Pipeline:
             return
 
         await self._record_stage(job_id, completed_stage, "succeeded")
+        await self._usage.finish_request(
+            job.provider_request_id,
+            succeeded=True,
+            status_code=200,
+            duration_seconds=duration_seconds,
+            audio_url=audio_url,
+        )
 
         # Сохраняем audio_url последней внешней стадии в input_payload.runtime
         runtime = (job.input_payload or {}).get("_runtime") or {}
@@ -174,6 +208,29 @@ class Pipeline:
         пробуем stable-audio (один раз). Job остаётся `processing`, poller подхватит
         новый provider_request_id.
         """
+        async with self._sessionmaker() as session:
+            job = await session.get(Job, job_id)
+        with usage_scope(job_id=job_id, user_id=job.user_id if job else None):
+            if job is not None:
+                # No-op, если этот запрос уже закрыт успехом (сбой следующей стадии).
+                await self._usage.finish_request(
+                    job.provider_request_id, succeeded=False
+                )
+            await self._fail(
+                job_id=job_id,
+                failed_stage=failed_stage,
+                error_code=error_code,
+                error_message=error_message,
+            )
+
+    async def _fail(
+        self,
+        *,
+        job_id: UUID,
+        failed_stage: JobStage,
+        error_code: str,
+        error_message: str,
+    ) -> None:
         if failed_stage == JobStage.music_generation and error_code == "PROVIDER_FAILED":
             retried = await self._try_music_fallback(job_id, error_message)
             if retried:

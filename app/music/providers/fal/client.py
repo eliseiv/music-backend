@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Awaitable, Callable
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping
 
 import httpx
@@ -10,8 +13,19 @@ from app.api.errors import FalProviderError, FalTimeout, WebhookPayloadInvalid
 from app.logging_config import provider_var
 from app.music.providers.fal.base import FalStatusResult, FalSubmitResult, FalWebhookEvent
 from app.music.providers.fal.signature import body_digest, verify_signature
+from app.music.services.provider_costs import (
+    ANY_LLM_ENDPOINT,
+    FalRequestOutcome,
+    ProviderCallRecorder,
+    characters_quantity,
+)
 
 logger = logging.getLogger(__name__)
+
+VOICE_CLONE_ENDPOINT = "fal-ai/minimax/voice-clone"
+REQUEST_ID_HEADER = "x-fal-request-id"
+_NANO_USD = Decimal(1_000_000_000)
+_MAX_BILLING_PAGES = 5
 
 
 class FalAiProvider:
@@ -30,10 +44,15 @@ class FalAiProvider:
         webhook_secret: str,
         timeout_seconds: float = 30.0,
         llm_model: str = "google/gemini-2.5-flash-lite",
+        platform_base_url: str = "https://api.fal.ai/v1",
+        billing_api_key: str = "",
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        if not api_key:
-            raise RuntimeError("FAL_API_KEY is required")
         self._api_key = api_key
+        self._billing_api_key = billing_api_key
+        self._platform_base = platform_base_url.rstrip("/")
+        self._key_resolver: Callable[[], Awaitable[str]] | None = None
+        self._recorder: ProviderCallRecorder | None = None
         self._base_url = base_url.rstrip("/")
         self._music_model = music_model
         self._refine_model = refine_model
@@ -42,12 +61,35 @@ class FalAiProvider:
         self._webhook_secret = webhook_secret
         self._timeout = timeout_seconds
         self._client = httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_seconds),
-            headers={"Authorization": f"Key {api_key}"},
+            timeout=httpx.Timeout(timeout_seconds), transport=transport
         )
 
     async def aclose(self) -> None:
         await self._client.aclose()
+
+    def bind(
+        self,
+        *,
+        key_resolver: Callable[[], Awaitable[str]] | None = None,
+        recorder: ProviderCallRecorder | None = None,
+    ) -> None:
+        """Подключает действующий ключ (оверлей CRM поверх .env) и учёт вызовов."""
+        self._key_resolver = key_resolver
+        self._recorder = recorder
+
+    async def _effective_key(self) -> str:
+        if self._key_resolver is not None:
+            return await self._key_resolver()
+        return self._api_key
+
+    async def is_configured(self) -> bool:
+        return bool(await self._effective_key())
+
+    async def _auth(self) -> dict[str, str]:
+        key = await self._effective_key()
+        if not key:
+            raise FalProviderError("fal API key is not configured")
+        return {"Authorization": f"Key {key}"}
 
     # ---------- public submit methods ----------
 
@@ -73,6 +115,7 @@ class FalAiProvider:
             payload=payload,
             webhook_url=webhook_url,
             idempotency_key=idempotency_key,
+            stage="music_generation",
         )
 
     async def submit_audio_to_audio_refine(
@@ -88,6 +131,7 @@ class FalAiProvider:
             payload={"audio_url": source_audio_url, "prompt": prompt},
             webhook_url=webhook_url,
             idempotency_key=idempotency_key,
+            stage="audio_to_audio_refine",
         )
 
     async def submit_stable_audio(
@@ -108,6 +152,7 @@ class FalAiProvider:
             payload=payload,
             webhook_url=webhook_url,
             idempotency_key=idempotency_key,
+            stage="music_fallback",
         )
 
     async def submit_ace_step_vocal(
@@ -124,6 +169,7 @@ class FalAiProvider:
             payload=payload,
             webhook_url=webhook_url,
             idempotency_key=idempotency_key,
+            stage="music_fallback",
         )
 
     async def generate_lyrics(
@@ -147,18 +193,19 @@ class FalAiProvider:
         )
         full_prompt = f"{system}\n\nTheme: {prompt}\n\nLyrics:"
 
-        url = f"https://fal.run/fal-ai/any-llm"
+        url = f"https://fal.run/{ANY_LLM_ENDPOINT}"
         body = {"model": model, "prompt": full_prompt}
         token = provider_var.set(self.PROVIDER_NAME)
         try:
-            try:
-                resp = await self._client.post(url, json=body, timeout=60.0)
-            except httpx.TimeoutException as exc:
-                raise FalTimeout() from exc
-            except httpx.HTTPError as exc:
-                raise FalProviderError(
-                    f"fal LLM call failed: {exc.__class__.__name__}: {exc}"
-                ) from exc
+            resp = await self._sync_call(
+                url,
+                body,
+                timeout_seconds=60.0,
+                endpoint=ANY_LLM_ENDPOINT,
+                stage="lyrics",
+                model=model,
+                error_prefix="fal LLM call failed",
+            )
             if resp.status_code >= 400:
                 raise FalProviderError(
                     f"fal LLM returned {resp.status_code}: {resp.text[:200]}"
@@ -219,6 +266,8 @@ class FalAiProvider:
             payload=payload,
             webhook_url=webhook_url,
             idempotency_key=idempotency_key,
+            stage="vocal_tts",
+            quantity=characters_quantity(text),
         )
 
     async def voice_clone(self, *, audio_url: str) -> str:
@@ -227,18 +276,19 @@ class FalAiProvider:
         Sync вызов (не queue): принимает audio_url с референс-голосом,
         возвращает custom_voice_id для использования в submit_speech.
         """
-        url = "https://fal.run/fal-ai/minimax/voice-clone"
+        url = f"https://fal.run/{VOICE_CLONE_ENDPOINT}"
         body = {"audio_url": audio_url}
         token = provider_var.set(self.PROVIDER_NAME)
         try:
-            try:
-                resp = await self._client.post(url, json=body, timeout=120.0)
-            except httpx.TimeoutException as exc:
-                raise FalTimeout() from exc
-            except httpx.HTTPError as exc:
-                raise FalProviderError(
-                    f"voice_clone failed: {exc.__class__.__name__}: {exc}"
-                ) from exc
+            resp = await self._sync_call(
+                url,
+                body,
+                timeout_seconds=120.0,
+                endpoint=VOICE_CLONE_ENDPOINT,
+                stage="voice_clone",
+                model=None,
+                error_prefix="voice_clone failed",
+            )
             if resp.status_code >= 400:
                 raise FalProviderError(
                     f"voice_clone returned {resp.status_code}: {resp.text[:200]}"
@@ -266,12 +316,14 @@ class FalAiProvider:
     ) -> str:
         token = provider_var.set(self.PROVIDER_NAME)
         try:
+            auth = await self._auth()
             # 1. initiate — получаем presigned upload_url + финальный file_url
             initiate_url = f"{self.REST_STORAGE_BASE}/storage/upload/initiate"
             try:
                 init_resp = await self._client.post(
                     initiate_url,
                     json={"file_name": filename, "content_type": content_type},
+                    headers=auth,
                 )
             except httpx.TimeoutException as exc:
                 raise FalTimeout() from exc
@@ -298,7 +350,7 @@ class FalAiProvider:
                 put_resp = await self._client.put(
                     upload_url,
                     content=content,
-                    headers={"Content-Type": content_type},
+                    headers={**auth, "Content-Type": content_type},
                     # presigned URL не любит наш дефолтный Authorization
                 )
             except httpx.TimeoutException as exc:
@@ -394,24 +446,41 @@ class FalAiProvider:
         payload: dict[str, Any],
         webhook_url: str | None,
         idempotency_key: str,
+        stage: str,
+        quantity: Decimal | None = None,
     ) -> FalSubmitResult:
         url = f"{self._base_url}/{model}"
         params = {}
-        headers: dict[str, str] = {"X-Idempotency-Key": idempotency_key}
         if webhook_url:
             params["fal_webhook"] = webhook_url
         token = provider_var.set(self.PROVIDER_NAME)
         try:
+            headers = {**await self._auth(), "X-Idempotency-Key": idempotency_key}
+            call_id = (
+                await self._recorder.begin(
+                    endpoint=model, stage=stage, quantity=quantity, sync=False
+                )
+                if self._recorder is not None
+                else None
+            )
             try:
                 response = await self._client.post(
                     url, json=payload, params=params, headers=headers
                 )
-            except httpx.TimeoutException as exc:
-                raise FalTimeout() from exc
             except httpx.HTTPError as exc:
+                await self._record_transport_error(call_id, exc)
+                if isinstance(exc, httpx.TimeoutException):
+                    raise FalTimeout() from exc
                 raise FalProviderError(
                     f"fal submit failed: {exc.__class__.__name__}: {exc}"
                 ) from exc
+            if response.status_code >= 400 and self._recorder is not None:
+                await self._recorder.finish(
+                    call_id,
+                    succeeded=False,
+                    status_code=response.status_code,
+                    request_id=response.headers.get(REQUEST_ID_HEADER),
+                )
             if response.status_code >= 500:
                 raise FalProviderError(
                     f"fal returned {response.status_code} for {model}"
@@ -432,6 +501,8 @@ class FalAiProvider:
             )
             if not request_id:
                 raise FalProviderError("fal response missing request_id")
+            if self._recorder is not None:
+                await self._recorder.accepted(call_id, request_id=str(request_id))
             return FalSubmitResult(
                 request_id=str(request_id),
                 status=(data.get("status") or "queued").lower(),
@@ -441,6 +512,146 @@ class FalAiProvider:
             )
         finally:
             provider_var.reset(token)
+
+    async def _sync_call(
+        self,
+        url: str,
+        body: dict[str, Any],
+        *,
+        timeout_seconds: float,
+        endpoint: str,
+        stage: str,
+        model: str | None,
+        error_prefix: str,
+    ) -> httpx.Response:
+        """Sync-вызов fal.run с учётом исхода: строка пишется до запроса."""
+        headers = await self._auth()
+        call_id = (
+            await self._recorder.begin(
+                endpoint=endpoint, stage=stage, model=model, sync=True
+            )
+            if self._recorder is not None
+            else None
+        )
+        try:
+            resp = await self._client.post(
+                url, json=body, timeout=timeout_seconds, headers=headers
+            )
+        except httpx.HTTPError as exc:
+            await self._record_transport_error(call_id, exc)
+            if isinstance(exc, httpx.TimeoutException):
+                raise FalTimeout() from exc
+            raise FalProviderError(
+                f"{error_prefix}: {exc.__class__.__name__}: {exc}"
+            ) from exc
+        if self._recorder is not None:
+            await self._recorder.finish(
+                call_id,
+                succeeded=resp.status_code < 400,
+                status_code=resp.status_code,
+                request_id=resp.headers.get(REQUEST_ID_HEADER),
+            )
+        return resp
+
+    async def _record_transport_error(self, call_id, exc: httpx.HTTPError) -> None:
+        """fal не ответил (таймаут, обрыв): исход вызова неизвестен."""
+        if self._recorder is not None:
+            await self._recorder.finish(
+                call_id, succeeded=False, status_code=None, answered=False
+            )
+
+    # ---------- учёт себестоимости ----------
+
+    async def fetch_request_outcome(
+        self, *, endpoint: str, request_id: str
+    ) -> FalRequestOutcome:
+        """Исход queue-запроса для учёта: HTTP-код результата и выходной файл.
+
+        В отличие от `fetch_status`, не сводит 429/5xx ответа fal к FAILED:
+        временный сбой — исключение, вызывающий повторит позже.
+        """
+        auth = await self._auth()
+        base = f"{self._base_url}/{endpoint.strip('/')}/requests/{request_id}"
+        try:
+            status_resp = await self._client.get(f"{base}/status", headers=auth)
+        except httpx.HTTPError as exc:
+            raise FalProviderError(
+                f"fal status fetch failed: {exc.__class__.__name__}"
+            ) from exc
+        if status_resp.status_code == 404:
+            return FalRequestOutcome(state="gone")
+        if status_resp.status_code >= 400:
+            raise FalProviderError(f"fal status returned {status_resp.status_code}")
+        status = str(_json_object(status_resp).get("status") or "").upper()
+        if status != "COMPLETED":
+            return FalRequestOutcome(state="running")
+        try:
+            result_resp = await self._client.get(base, headers=auth)
+        except httpx.HTTPError as exc:
+            raise FalProviderError(
+                f"fal result fetch failed: {exc.__class__.__name__}"
+            ) from exc
+        code = result_resp.status_code
+        if code in {401, 403, 429}:
+            raise FalProviderError(f"fal result returned {code}")
+        if code == 404:
+            # Результат истёк: исход по нему уже не узнать.
+            return FalRequestOutcome(state="gone")
+        if not 200 <= code < 300:
+            return FalRequestOutcome(state="done", status_code=code)
+        audio_url, duration = _audio_output(_json_object(result_resp))
+        return FalRequestOutcome(
+            state="done", status_code=code, audio_url=audio_url, duration_seconds=duration
+        )
+
+    async def billed_costs(
+        self, *, request_ids: list[str], start: datetime, end: datetime
+    ) -> dict[str, Decimal] | None:
+        """USD, списанные fal за каждый запрос (события биллинга).
+
+        None — ключу нельзя читать биллинг: о списаниях ничего не известно.
+        """
+        key = self._billing_api_key or await self._effective_key()
+        if not key:
+            return None
+        costs: dict[str, Decimal] = {}
+        cursor: str | None = None
+        for _ in range(_MAX_BILLING_PAGES):
+            params: dict[str, str] = {
+                "request_id": ",".join(request_ids),
+                "start": _iso(start),
+                "end": _iso(end),
+                "limit": "1000",
+            }
+            if cursor:
+                params["cursor"] = cursor
+            try:
+                response = await self._client.get(
+                    f"{self._platform_base}/models/billing-events",
+                    params=params,
+                    headers={"Authorization": f"Key {key}"},
+                )
+            except httpx.HTTPError as exc:
+                raise FalProviderError(
+                    f"fal billing fetch failed: {exc.__class__.__name__}"
+                ) from exc
+            if response.status_code in {401, 403}:
+                return None
+            if not 200 <= response.status_code < 300:
+                raise FalProviderError(
+                    f"fal billing returned {response.status_code}"
+                )
+            data = _json_object(response)
+            for event in data.get("billing_events") or []:
+                amount = _event_cost(event)
+                if amount is not None:
+                    rid = str(event["request_id"])
+                    costs[rid] = costs.get(rid, Decimal(0)) + amount
+            next_cursor = data.get("next_cursor")
+            cursor = next_cursor if isinstance(next_cursor, str) and next_cursor else None
+            if not cursor:
+                return costs
+        raise FalProviderError("fal billing returned too many pages")
 
     async def fetch_status(
         self, *, model: str, request_id: str
@@ -455,8 +666,9 @@ class FalAiProvider:
             status_url = (
                 f"{self._base_url}/{model}/requests/{request_id}/status"
             )
+            auth = await self._auth()
             try:
-                resp = await self._client.get(status_url)
+                resp = await self._client.get(status_url, headers=auth)
             except httpx.TimeoutException as exc:
                 raise FalTimeout() from exc
             except httpx.HTTPError as exc:
@@ -485,7 +697,7 @@ class FalAiProvider:
             # Забираем результат
             result_url = f"{self._base_url}/{model}/requests/{request_id}"
             try:
-                result_resp = await self._client.get(result_url)
+                result_resp = await self._client.get(result_url, headers=auth)
             except (httpx.TimeoutException, httpx.HTTPError) as exc:
                 raise FalProviderError(
                     f"fal result fetch failed: {exc.__class__.__name__}"
@@ -537,3 +749,51 @@ class FalAiProvider:
             )
         finally:
             provider_var.reset(token)
+
+
+def _json_object(response: httpx.Response) -> dict[str, Any]:
+    try:
+        data = response.json()
+    except ValueError as exc:
+        raise FalProviderError("fal returned non-JSON body") from exc
+    if not isinstance(data, dict):
+        raise FalProviderError("fal returned non-object JSON")
+    return data
+
+
+def _audio_output(result: dict[str, Any]) -> tuple[str | None, float | None]:
+    audio_url: str | None = None
+    duration: Any = None
+    for key in ("audio", "audio_file", "audio_url", "output", "result"):
+        value = result.get(key)
+        if isinstance(value, dict):
+            audio_url = audio_url or value.get("url") or value.get("audio_url")
+            duration = duration or value.get("duration") or value.get("duration_seconds")
+        elif isinstance(value, str):
+            audio_url = audio_url or value
+    duration = duration or result.get("duration_seconds")
+    try:
+        seconds = float(duration) if duration is not None else None
+    except (TypeError, ValueError):
+        seconds = None
+    return (audio_url if isinstance(audio_url, str) else None), seconds
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _event_cost(event: object) -> Decimal | None:
+    """Сумма одного события биллинга после скидок."""
+    if not isinstance(event, dict) or not isinstance(event.get("request_id"), str):
+        return None
+    nano = event.get("cost_estimate_nano_usd")
+    total = event.get("cost_total")
+    try:
+        if isinstance(nano, int | float) and not isinstance(nano, bool):
+            return Decimal(str(nano)) / _NANO_USD
+        if isinstance(total, int | float) and not isinstance(total, bool):
+            return Decimal(str(total))
+    except InvalidOperation:
+        return None
+    return None

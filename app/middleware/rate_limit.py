@@ -45,6 +45,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             "/openapi.json",
             "/v1/webhooks/fal",
             "/v1/webhooks/billing/adapty",
+            "/v1/billing/adapty/webhook",
             "/v1/webhooks/billing/rf",
         }
     )
