@@ -287,6 +287,49 @@ Capture после fal: `required_tokens_for_capture(rule, actual_duration_secon
 
 ---
 
+## CRM Admin API
+
+Интеграция с Broad CRM (контракт закреплён на коммите CRM `5d0cf97b`, снимок схем —
+`tests/contract/crm_schemas/`). Префикс `/v1/admin`, авторизация — заголовок
+`X-Admin-Key` = `ADMIN_API_KEY` (сравнение constant-time; пустой `ADMIN_API_KEY` → 401
+на всё). Ошибки — `{"detail": ...}`, не конверт мобильного API.
+
+| Метод | Путь | Что отдаёт / делает |
+|---|---|---|
+| GET | `/capabilities` | фичи: `products.read/write_tokens/write_archived/create/delete`, `pricing.read/write_tokens`, `settings.write`, `requests.costs`, `credentials.read`, `credentials.write` (при заданном `KMS_LOCAL_MASTER_KEY`) |
+| GET | `/users`, `/users/{id}`, `/stats` | пользователи `music_users` (`external_id` = `X-User-Id`), баланс, подписка |
+| GET | `/users/{id}/payments` | платежи из биллинг-вебхуков (`billing_payments`); сумма — `price_usd` события Adapty, иначе `null` |
+| GET | `/users/{id}/requests` | генерации (`jobs`): `tokens_spent`, `provider_cost_usd` (сумма вызовов fal по job'у, `null` — если хоть один не измерен), `refunded` |
+| POST | `/users/{id}/tokens` | начисление/списание; не идемпотентно; уход в минус → 400 |
+| POST | `/users/{id}/subscription` | выдача подписки; идемпотентно по `grant_id` |
+| GET/POST/PATCH/DELETE | `/products` | `token_products`; `product_id` = идентификатор товара в сторе. Созданный продукт начисляет `tokens` при покупке через Adapty; архивный скрыт из `/v1/tokens/products`, но покупки по нему начисляются; удалить можно только продукт без истории |
+| GET/PATCH | `/pricing` | тариф списания за трек (`pricing_rules`); правка создаёт новую версию правила, действующую со следующей генерации |
+| GET/PATCH | `/settings` | `fal_llm_model`, `music_url_check_enabled` (хранятся в `crm_settings`, читаются на каждом запросе) |
+| GET/PATCH | `/credentials` | `fal.api_key`: шифрованный оверлей поверх `.env` (AES-256-GCM, `instance_credentials`); клиент fal читает действующий ключ на каждом вызове |
+| GET | `/costs/daily` | расход на fal по дням UTC |
+
+Вебхук Adapty: `POST /v1/billing/adapty/webhook` (путь по соглашению CRM) — алиас
+прежнего `POST /v1/webhooks/billing/adapty`, тот же `ADAPTY_WEBHOOK_SECRET`.
+
+### Себестоимость вызовов fal
+
+Каждый платный вызов fal пишется строкой `provider_calls` (эндпоинт, стадия, исход,
+количество, USD). Источники цены, от точного к менее точному:
+
+1. Фактическое списание — `GET https://api.fal.ai/v1/models/billing-events` по
+   `request_id` (ключу нужен доступ `billing:usage:read`; см. `FAL_BILLING_API_KEY`).
+2. Официальная цена × количество — единственная таблица `FAL_PRICES` в
+   `app/music/services/provider_costs.py` (цены со страниц моделей fal, с URL).
+3. Вызов, отклонённый fal с HTTP-статусом ошибки, — `0`.
+4. Таймаут/обрыв без ответа, модель без цены, вызовы до миграции `0006` — `null`
+   («не измерено»).
+
+Фоновая сверка (`ProviderCostSettler`, каждые `PROVIDER_COST_SETTLE_INTERVAL_SECONDS`)
+сама узнаёт у fal исход queue-вызовов, не закрытых вебхуком или поллером, и заменяет
+оценку по прайсу фактическим списанием (ждёт событие биллинга до 48 часов). В
+`/costs/daily` вызовы без известной себестоимости идут отдельной строкой под именем
+эндпоинта с `spend_usd: null`; строка `fal` — сумма оценённых вызовов.
+
 ## Конфигурация (ENV)
 
 | Переменная | Назначение |
