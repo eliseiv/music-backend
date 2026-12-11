@@ -8,6 +8,7 @@ import pytest
 import pytest_asyncio
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
+from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -27,6 +28,12 @@ os.environ.setdefault("FAL_WEBHOOK_SECRET", "test-secret")
 os.environ.setdefault("FAL_USE_STUB", "false")
 os.environ.setdefault("ADAPTY_WEBHOOK_SECRET", "test-adapty-secret")
 os.environ.setdefault("RF_BILLING_WEBHOOK_SECRET", "test-rf-secret")
+os.environ.setdefault("ADMIN_API_KEY", "test-admin-key")
+# base64 от 32 нулевых байт — только для тестов шифрования креденшлов.
+os.environ.setdefault(
+    "KMS_LOCAL_MASTER_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+)
+os.environ.setdefault("PROVIDER_COST_SETTLE_INTERVAL_SECONDS", "0")
 # disable HEAD-checks by default in tests (avoid network calls)
 os.environ.setdefault("MUSIC_URL_CHECK_ENABLED", "false")
 
@@ -79,7 +86,9 @@ async def _truncate_music(engine: AsyncEngine):
     yield
     async with engine.begin() as conn:
         await conn.exec_driver_sql(
-            "TRUNCATE TABLE job_stage_log, tracks, jobs, token_ledger, "
+            "TRUNCATE TABLE provider_calls, billing_payments, crm_settings, "
+            "crm_changes, instance_credentials, "
+            "job_stage_log, tracks, jobs, token_ledger, "
             "token_wallets, subscription_state, processed_webhooks, "
             "samples, beats, token_products, pricing_rules, "
             "music_users RESTART IDENTITY CASCADE"
@@ -130,3 +139,51 @@ def auth_headers():
         }
 
     return _make
+
+
+ADMIN_HEADERS = {"X-Admin-Key": "test-admin-key", "X-Admin-Actor": "crm:test"}
+ADMIN_PREFIX = "/v1/admin"
+
+
+@pytest.fixture
+def mock_fal():
+    from tests.fakes.mock_fal import MockFal
+
+    return MockFal()
+
+
+@pytest_asyncio.fixture
+async def real_fal(settings, engine, mock_fal, _truncate_music):
+    """Приложение с настоящим `FalAiProvider` поверх HTTP-двойника fal."""
+    from app.main import create_app
+    from app.music.providers.fal.client import FalAiProvider
+
+    sm = async_sessionmaker(engine, expire_on_commit=False, class_=AsyncSession)
+    provider = FalAiProvider(
+        api_key="env-fal-key",
+        base_url=settings.FAL_BASE_URL,
+        music_model=settings.FAL_MUSIC_MODEL,
+        refine_model=settings.FAL_REFINE_MODEL,
+        speech_model=settings.FAL_SPEECH_MODEL,
+        llm_model=settings.FAL_LLM_MODEL,
+        webhook_secret=settings.FAL_WEBHOOK_SECRET.get_secret_value(),
+        transport=mock_fal.transport,
+    )
+    app = create_app(
+        settings.model_copy(
+            update={
+                "MUSIC_POLL_ENABLED": False,
+                "FAL_API_KEY": SecretStr("env-fal-key"),
+            }
+        ),
+        fal_factory=lambda _settings: provider,
+        sessionmaker=sm,
+        engine=engine,
+    )
+    async with LifespanManager(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app),
+            base_url="http://test",
+            headers={"Authorization": "Bearer testkey"},
+        ) as client:
+            yield client, provider, sm
