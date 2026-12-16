@@ -175,7 +175,8 @@ STRICT_JSON = {
     "missing cta": lambda s: s.replace('"cta": {', '"cta_": {'),
     "missing effective_date": lambda s: s.replace('"effective_date": null, ', "", 1),
     # Regressions: parser limits and an undecodable key must be 422, never 500.
-    "deep nesting": lambda s: "[" * 100_000,
+    # Far past the recursion limit, yet under SETTINGS_BODY_LIMIT so it reaches the parser.
+    "deep nesting": lambda s: "[" * 50_000,
     "5000-digit integer": lambda s: s.replace(
         '"app_name": "Moviraq"', '"app_name": 1' + "0" * 5000
     ),
@@ -198,6 +199,7 @@ async def test_strict_json_is_422(app_client: AsyncClient, case: str) -> None:
 async def test_strict_json_settings_is_422(app_client: AsyncClient, case: str) -> None:
     source = json.dumps({"app_name": "Moviraq", "support_email": "a@example.com"})
     payload = STRICT_JSON[case](source)
+    assert len(payload.encode()) <= site.SETTINGS_BODY_LIMIT
     await put_site(app_client, site_body())
     response = await put_raw(app_client, "/site/settings", payload.encode())
     assert response.status_code == 422, response.text
