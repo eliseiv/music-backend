@@ -137,7 +137,7 @@ class SubscriptionGrant(StrictModel):
 
 
 @router.get("/capabilities", summary="Возможности инстанса")
-async def capabilities(credentials: Credentials) -> dict[str, Any]:
+async def capabilities(request: Request, credentials: Credentials) -> dict[str, Any]:
     # Только то, что инстанс действительно исполняет: CRM включает свои
     # контролы по этому списку.
     features = [
@@ -155,6 +155,8 @@ async def capabilities(credentials: Credentials) -> dict[str, Any]:
     ]
     if credentials.writable:
         features.append("credentials.write")
+    if await request.app.state.analytics_relay.advertised(request.app.router.routes):
+        features.append("analytics_relay")
     return {
         "contract_version": 1,
         "features": features,

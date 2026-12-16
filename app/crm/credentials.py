@@ -13,6 +13,7 @@ import binascii
 import hashlib
 import logging
 import os
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
@@ -31,6 +32,8 @@ from app.music.models import CrmChange, InstanceCredential
 logger = logging.getLogger(__name__)
 
 FAL_KEY_CREDENTIAL = "fal.api_key"
+ANALYTICS_RELAY_TOKEN = "analytics.relay_token"
+ANALYTICS_RELAY_PATH = "analytics.relay_path"
 CREDENTIAL_MAX_LENGTH = 4096
 
 _NONCE_BYTES = 12
@@ -40,6 +43,32 @@ _FINGERPRINT_HEX = 12
 _PRINTABLE_MIN, _PRINTABLE_MAX = 0x21, 0x7E
 
 
+class CredentialUnavailableError(RuntimeError):
+    """Записанное из CRM значение не расшифровывается (нет ключа, другой ключ, порча строки)."""
+
+
+# Путь пересылки продуктовой аналитики (CRM ADR-258 §2, правила пути ADR-231 §2.3): без
+# параметров и вне служебных путей инстанса, иначе его займёт маршрут или nginx.
+_RELAY_PATH = re.compile(r"(/[a-z0-9][a-z0-9_-]{0,47})+")
+_RELAY_PATH_MAX_LENGTH = 200
+_RESERVED_FIRST_SEGMENTS = frozenset({"health", "healthz", "ready", "metrics", "static"})
+_RESERVED_PREFIXES = ("docs", "redoc", "openapi")
+
+
+def relay_path_error(value: str) -> str | None:
+    """Текст отказа для пути пересылки или ``None``; значение в текст не попадает."""
+    if len(value) > _RELAY_PATH_MAX_LENGTH or _RELAY_PATH.fullmatch(value) is None:
+        return "Expected an absolute path of lowercase segments: /word/word/word"
+    segments = value.split("/")[1:]
+    if (
+        segments[0] in _RESERVED_FIRST_SEGMENTS
+        or segments[0].startswith(_RESERVED_PREFIXES)
+        or segments[:2] == ["v1", "admin"]
+    ):
+        return "Path is reserved by the service"
+    return None
+
+
 @dataclass(frozen=True)
 class CredentialDef:
     credential_id: str
@@ -47,6 +76,8 @@ class CredentialDef:
     label: str
     description: str
     default: Callable[[Settings], str]
+    # Текст отказа для непустого значения неверного вида или None; значение не цитирует.
+    value_error: Callable[[str], str | None] | None = None
 
 
 CREDENTIALS: tuple[CredentialDef, ...] = (
@@ -60,6 +91,26 @@ CREDENTIALS: tuple[CredentialDef, ...] = (
             "из CRM значение из .env не действует, пока запись не удалена."
         ),
         default=lambda s: s.FAL_API_KEY.get_secret_value(),
+    ),
+    CredentialDef(
+        credential_id=ANALYTICS_RELAY_TOKEN,
+        group="Продуктовая аналитика",
+        label="Ключ пересылки продуктовой аналитики",
+        description=(
+            "Bearer-ключ relay, с которым бэкенд пересылает клиентские события в сервис "
+            "продуктовой аналитики. Пустое значение выключает пересылку."
+        ),
+        default=lambda s: s.ANALYTICS_RELAY_TOKEN.get_secret_value(),
+    ),
+    CredentialDef(
+        credential_id=ANALYTICS_RELAY_PATH,
+        group="Продуктовая аналитика",
+        label="Путь пересылки продуктовой аналитики",
+        description=(
+            "Путь, на который приложение шлёт события; генерирует CRM, значение неизменно."
+        ),
+        default=lambda s: s.ANALYTICS_RELAY_PATH,
+        value_error=relay_path_error,
     ),
 )
 _REGISTRY: dict[str, CredentialDef] = {d.credential_id: d for d in CREDENTIALS}
@@ -104,12 +155,20 @@ class CredentialService:
     def writable(self) -> bool:
         return self._cipher is not None
 
-    async def effective(self, credential_id: str) -> str:
+    async def effective(self, credential_id: str, *, strict: bool = False) -> str:
         """Действующее значение. Сбой БД пробрасывается: откат на .env мог бы
-        вернуть в работу ключ, выключенный из CRM."""
+        вернуть в работу ключ, выключенный из CRM.
+
+        ``strict``: нерасшифровываемая запись из CRM — ``CredentialUnavailableError``
+        (без лога: вызывающий решает сам) вместо отката на .env."""
         definition = _REGISTRY[credential_id]
         async with self._sessionmaker() as session:
             row = await session.get(InstanceCredential, credential_id)
+        if strict and row is not None:
+            value = self._decrypt(credential_id, row.ciphertext, log=False)
+            if value is None:
+                raise CredentialUnavailableError(credential_id)
+            return value
         return self._resolve(definition, row).value
 
     async def list_items(self) -> list[dict[str, Any]]:
@@ -145,6 +204,10 @@ class CredentialService:
                     status_code=400,
                     detail="Value must contain only printable ASCII characters without spaces",
                 )
+            if value and definition.value_error is not None:
+                problem = definition.value_error(value)
+                if problem is not None:
+                    raise HTTPException(status_code=400, detail=problem)
             if self._cipher is None:
                 raise HTTPException(
                     status_code=400,
@@ -239,7 +302,9 @@ class CredentialService:
             decrypted=None,
         )
 
-    def _decrypt(self, credential_id: str, ciphertext: bytes) -> str | None:
+    def _decrypt(
+        self, credential_id: str, ciphertext: bytes, *, log: bool = True
+    ) -> str | None:
         try:
             if self._cipher is None:
                 raise LookupError("master key unavailable")
@@ -252,6 +317,8 @@ class CredentialService:
             )
             return plain.decode("utf-8")
         except (LookupError, ValueError, InvalidTag) as exc:
+            if not log:
+                return None
             logger.error(
                 "stored credential %s cannot be decrypted (%s); using .env",
                 credential_id,

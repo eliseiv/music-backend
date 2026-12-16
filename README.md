@@ -296,7 +296,7 @@ Capture после fal: `required_tokens_for_capture(rule, actual_duration_secon
 
 | Метод | Путь | Что отдаёт / делает |
 |---|---|---|
-| GET | `/capabilities` | фичи: `products.read/write_tokens/write_archived/create/delete`, `pricing.read/write_tokens`, `settings.write`, `requests.costs`, `credentials.read`, `credentials.write` (при заданном `KMS_LOCAL_MASTER_KEY`), `service_site` |
+| GET | `/capabilities` | фичи: `products.read/write_tokens/write_archived/create/delete`, `pricing.read/write_tokens`, `settings.write`, `requests.costs`, `credentials.read`, `credentials.write` (при заданном `KMS_LOCAL_MASTER_KEY`), `service_site`, `analytics_relay` (пересылка аналитики включена и её путь не занят маршрутом) |
 | GET | `/users`, `/users/{id}`, `/stats` | пользователи `music_users` (`external_id` = `X-User-Id`), баланс, подписка |
 | GET | `/users/{id}/payments` | платежи из биллинг-вебхуков (`billing_payments`); сумма — `price_usd` события Adapty, иначе `null` |
 | GET | `/users/{id}/requests` | генерации (`jobs`): `tokens_spent`, `provider_cost_usd` (сумма вызовов fal по job'у, `null` — если хоть один не измерен), `refunded` |
@@ -305,7 +305,7 @@ Capture после fal: `required_tokens_for_capture(rule, actual_duration_secon
 | GET/POST/PATCH/DELETE | `/products` | `token_products`; `product_id` = идентификатор товара в сторе. Созданный продукт начисляет `tokens` при покупке через Adapty; архивный скрыт из `/v1/tokens/products`, но покупки по нему начисляются; удалить можно только продукт без истории |
 | GET/PATCH | `/pricing` | тариф списания за трек (`pricing_rules`); правка создаёт новую версию правила, действующую со следующей генерации |
 | GET/PATCH | `/settings` | `fal_llm_model`, `music_url_check_enabled` (хранятся в `crm_settings`, читаются на каждом запросе) |
-| GET/PATCH | `/credentials` | `fal.api_key`: шифрованный оверлей поверх `.env` (AES-256-GCM, `instance_credentials`); клиент fal читает действующий ключ на каждом вызове |
+| GET/PATCH | `/credentials` | `fal.api_key`, `analytics.relay_token`, `analytics.relay_path`: шифрованный оверлей поверх `.env` (AES-256-GCM, `instance_credentials`), читается на каждом использовании |
 | GET | `/costs/daily` | расход на fal по дням UTC |
 | GET/PUT | `/site`, PUT `/site/settings` | сайт сервиса (admin API v1.12, фича `service_site`, контракт — broad-crm ADR-252 §12): атомарная замена страниц `home`/`privacy`/`terms`/`support` на 1..10 языках (тело ≤ 4 МиБ, строгий JSON, `422` с текстом), смена названия и email (тело ≤ 64 КиБ, `409` до первой публикации); `crm_site`, `crm_site_pages` (миграция `0007_crm_site`), журнал — `crm_changes` (только ревизии и отпечатки) |
 
@@ -315,6 +315,22 @@ Capture после fal: `required_tokens_for_capture(rule, actual_duration_secon
 домен — `PUBLIC_BASE_URL`: от него строятся абсолютные `hreflang` и `public_url`; пустой —
 `hreflang` относительные, `public_url` — `https://<хост запроса>`. В проде эти четыре пути
 проксирует nginx (`deploy/nginx/conf.d/app.conf`, `location = /` и т.д.).
+
+### Пересылка продуктовой аналитики (broad-crm ADR-258 §2)
+
+`POST <analytics.relay_path>` → `ANALYTICS_INGEST_URL/v1/events`: клиентские события уходят в
+приём сервиса продуктовой аналитики байт в байт (gzip не распаковывается) с
+`Authorization: Bearer <analytics.relay_token>`, `X-Analytics-App-Id`, `Content-Type`,
+`Content-Encoding`. Путь генерирует CRM (`/слово/слово/слово`); маршрута у пересылки нет — это
+`default` роутера (`app/analytics/relay.py`), путь и ключ читаются из БД на каждом запросе.
+Пока не заданы адрес, ключ и путь (или путь не совпал) — `404` как у любого неизвестного пути;
+общего `/v1/analytics/events` нет. Проверки: `X-Analytics-App-Id` — канонический UUID (`400
+invalid_body`), лимит на IP клиента `ANALYTICS_RELAY_RATE_LIMIT_PER_IP`/мин в памяти процесса
+(`429 rate_limited`, `Retry-After: 60`), тело ≤ 1 МиБ (`413 payload_too_large`), одновременных
+пересылок ≤ `ANALYTICS_RELAY_MAX_INFLIGHT` (`503 relay_busy`, `Retry-After: 5`). Ответы приёма
+`200/400/401/403/413/429/503` с JSON-объектом проходят как есть, прочее — `503
+relay_unavailable`, `Retry-After: 30`. IP клиента — первый справа адрес `X-Forwarded-For` вне
+частных сетей (цепочка Traefik → nginx). В БД ничего не пишет.
 
 Вебхук Adapty: `POST /v1/billing/adapty/webhook` (путь по соглашению CRM) — алиас
 прежнего `POST /v1/webhooks/billing/adapty`, тот же `ADAPTY_WEBHOOK_SECRET`.
@@ -357,6 +373,9 @@ Capture после fal: `required_tokens_for_capture(rule, actual_duration_secon
 | `MUSIC_URL_CHECK_TIMEOUT_SECONDS` | Таймаут одной HEAD (3.0 default) |
 | `MUSIC_VOICE_MAX_BYTES` | Лимит голосового файла (25 MiB) |
 | `MUSIC_VOICE_ALLOWED_CONTENT_TYPES` | CSV allowlist |
+| `ANALYTICS_INGEST_URL` | Приём продуктовой аналитики (по умолчанию `https://oteahirwu.shop`); пусто — пересылка выключена |
+| `ANALYTICS_RELAY_TOKEN` / `ANALYTICS_RELAY_PATH` | Запасные значения креденшлов CRM `analytics.relay_token` / `analytics.relay_path` |
+| `ANALYTICS_RELAY_RATE_LIMIT_PER_IP` / `ANALYTICS_RELAY_MAX_INFLIGHT` | Лимит пересылок с IP в минуту (1200) / одновременных пересылок на процесс (16) |
 
 Полный список — в `.env.example`.
 
@@ -457,6 +476,7 @@ app/
   api/errors.py             APIError hierarchy + UPPER_CASE codes + envelope handlers
   api/v1/crm_admin.py       CRM admin API (/v1/admin)
   api/site.py               публичный сайт сервиса: /, /privacy, /terms, /support
+  analytics/relay.py        пересылка клиентских событий продуктовой аналитики (ADR-258)
   crm/                      CRM: service, credentials, site + site_render (v1.12)
   auth/                     ApiKeyResolver (uuid5)
   db/                       async engine/session/enums
