@@ -5,7 +5,7 @@ from functools import lru_cache
 from typing import Literal
 from uuid import UUID
 
-from pydantic import SecretStr, computed_field, field_validator
+from pydantic import Field, SecretStr, computed_field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _API_KEY_NAMESPACE = uuid.UUID("6f9ea6e8-5d3c-4d2b-9b6e-2e5b4f4a7d10")
@@ -62,6 +62,16 @@ class Settings(BaseSettings):
 
     ADAPTY_WEBHOOK_SECRET: SecretStr = SecretStr("")
     RF_BILLING_WEBHOOK_SECRET: SecretStr = SecretStr("")
+
+    # --- Пересылка клиентских событий продуктовой аналитики (CRM ADR-258 §2) ---
+    # Приём сервиса продуктовой аналитики; пусто выключает пересылку.
+    ANALYTICS_INGEST_URL: str = "https://oteahirwu.shop"
+    # Значения из .env для креденшлов CRM `analytics.relay_token` и `analytics.relay_path`.
+    ANALYTICS_RELAY_TOKEN: SecretStr = SecretStr("")
+    ANALYTICS_RELAY_PATH: str = ""
+    ANALYTICS_RELAY_RATE_LIMIT_PER_IP: int = Field(default=1200, ge=1)
+    # Одновременных пересылок на процесс (и размер пула соединений к приёму).
+    ANALYTICS_RELAY_MAX_INFLIGHT: int = Field(default=16, ge=1)
 
     MUSIC_MAX_CONCURRENT_GENERATIONS: int = 8
     MUSIC_VOICE_MAX_BYTES: int = 26_214_400  # 25 MiB

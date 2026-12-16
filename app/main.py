@@ -4,9 +4,11 @@ import asyncio
 import logging
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI
 from fastapi.responses import ORJSONResponse
 
+from app.analytics.relay import AnalyticsRelay
 from app.api import site
 from app.api.errors import register_exception_handlers
 from app.api.v1.router import api_v1_router
@@ -66,9 +68,11 @@ def create_app(
     fal_factory=None,
     sessionmaker=None,
     engine=None,
+    analytics_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     setup_logging(settings.LOG_LEVEL)
+    analytics_relay = AnalyticsRelay(settings, transport=analytics_transport)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -85,6 +89,7 @@ def create_app(
 
         credentials = CredentialService(app.state.sessionmaker, settings)
         app.state.credential_service = credentials
+        analytics_relay.bind(credentials)
 
         fal = (fal_factory or _default_fal_factory)(settings)
         app.state.fal_provider = fal
@@ -155,6 +160,7 @@ def create_app(
                     await settler_task
                 except (asyncio.CancelledError, Exception):
                     pass
+            await analytics_relay.aclose()
             if poller is not None:
                 try:
                     await poller.stop()
@@ -284,6 +290,9 @@ def create_app(
 
     app.include_router(api_v1_router)
     app.include_router(site.router)
+    # У пересылки аналитики нет своего маршрута: её путь — креденшл CRM (ADR-258 §2).
+    app.state.analytics_relay = analytics_relay
+    app.router.default = analytics_relay.handler(app.router.not_found)
 
     @app.get(
         "/healthz",

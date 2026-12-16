@@ -44,6 +44,8 @@ CRM_FEATURES = {
     "route_aliases",
     "legal_documents",
     "service_site",
+    # CRM ADR-258 §2: пересылка клиентских событий продуктовой аналитики включена.
+    "analytics_relay",
 }
 # То, что CRM добавляет сама, оборачивая строку бэка.
 BACKEND_FIELDS = {
@@ -388,7 +390,11 @@ def crm_credential_item(item: dict[str, Any]) -> economics.BackendCredentialItem
 async def test_credentials(app_client) -> None:
     raw = await get(app_client, "/credentials")
     items = crm_credentials.credential_items(raw)
-    assert [item["credential_id"] for item in items] == ["fal.api_key"]
+    assert [item["credential_id"] for item in items] == [
+        "fal.api_key",
+        "analytics.relay_token",
+        "analytics.relay_path",
+    ]
     for item in items:
         crm_credential_item(item)
     value = "fal-contract-key"
