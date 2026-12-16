@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import ORJSONResponse
 
+from app.api import site
 from app.api.errors import register_exception_handlers
 from app.api.v1.router import api_v1_router
 from app.auth.api_keys import ApiKeyResolver
@@ -255,6 +256,13 @@ def create_app(
                 ),
             },
             {
+                "name": "Сайт",
+                "description": (
+                    "Сайт сервиса, опубликованный из CRM (без авторизации): главная, "
+                    "поддержка, политика конфиденциальности и условия использования."
+                ),
+            },
+            {
                 "name": "Система",
                 "description": "Служебные эндпоинты (healthcheck).",
             },
@@ -275,6 +283,7 @@ def create_app(
     app.add_middleware(RequestContextMiddleware)
 
     app.include_router(api_v1_router)
+    app.include_router(site.router)
 
     @app.get(
         "/healthz",

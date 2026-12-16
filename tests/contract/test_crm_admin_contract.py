@@ -43,6 +43,7 @@ CRM_FEATURES = {
     "docs.basic_auth",
     "route_aliases",
     "legal_documents",
+    "service_site",
 }
 # То, что CRM добавляет сама, оборачивая строку бэка.
 BACKEND_FIELDS = {

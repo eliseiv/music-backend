@@ -296,7 +296,7 @@ Capture после fal: `required_tokens_for_capture(rule, actual_duration_secon
 
 | Метод | Путь | Что отдаёт / делает |
 |---|---|---|
-| GET | `/capabilities` | фичи: `products.read/write_tokens/write_archived/create/delete`, `pricing.read/write_tokens`, `settings.write`, `requests.costs`, `credentials.read`, `credentials.write` (при заданном `KMS_LOCAL_MASTER_KEY`) |
+| GET | `/capabilities` | фичи: `products.read/write_tokens/write_archived/create/delete`, `pricing.read/write_tokens`, `settings.write`, `requests.costs`, `credentials.read`, `credentials.write` (при заданном `KMS_LOCAL_MASTER_KEY`), `service_site` |
 | GET | `/users`, `/users/{id}`, `/stats` | пользователи `music_users` (`external_id` = `X-User-Id`), баланс, подписка |
 | GET | `/users/{id}/payments` | платежи из биллинг-вебхуков (`billing_payments`); сумма — `price_usd` события Adapty, иначе `null` |
 | GET | `/users/{id}/requests` | генерации (`jobs`): `tokens_spent`, `provider_cost_usd` (сумма вызовов fal по job'у, `null` — если хоть один не измерен), `refunded` |
@@ -307,6 +307,14 @@ Capture после fal: `required_tokens_for_capture(rule, actual_duration_secon
 | GET/PATCH | `/settings` | `fal_llm_model`, `music_url_check_enabled` (хранятся в `crm_settings`, читаются на каждом запросе) |
 | GET/PATCH | `/credentials` | `fal.api_key`: шифрованный оверлей поверх `.env` (AES-256-GCM, `instance_credentials`); клиент fal читает действующий ключ на каждом вызове |
 | GET | `/costs/daily` | расход на fal по дням UTC |
+| GET/PUT | `/site`, PUT `/site/settings` | сайт сервиса (admin API v1.12, фича `service_site`, контракт — broad-crm ADR-252 §12): атомарная замена страниц `home`/`privacy`/`terms`/`support` на 1..10 языках (тело ≤ 4 МиБ, строгий JSON, `422` с текстом), смена названия и email (тело ≤ 64 КиБ, `409` до первой публикации); `crm_site`, `crm_site_pages` (миграция `0007_crm_site`), журнал — `crm_changes` (только ревизии и отпечатки) |
+
+Публичный сайт — `GET`/`HEAD` `/`, `/privacy`, `/terms`, `/support` без авторизации, `?lang=<code>`
+(иначе язык по умолчанию); до первого `PUT /v1/admin/site` — `404` (документов v1.9 «legal» у
+сервиса нет). Отрисовка — `app/crm/site_render.py`, Markdown — `markdown-it-py` 3.x. Канонический
+домен — `PUBLIC_BASE_URL`: от него строятся абсолютные `hreflang` и `public_url`; пустой —
+`hreflang` относительные, `public_url` — `https://<хост запроса>`. В проде эти четыре пути
+проксирует nginx (`deploy/nginx/conf.d/app.conf`, `location = /` и т.д.).
 
 Вебхук Adapty: `POST /v1/billing/adapty/webhook` (путь по соглашению CRM) — алиас
 прежнего `POST /v1/webhooks/billing/adapty`, тот же `ADAPTY_WEBHOOK_SECRET`.
@@ -337,7 +345,7 @@ Capture после fal: `required_tokens_for_capture(rule, actual_duration_secon
 | `DATABASE_URL` | `postgresql+asyncpg://user:pass@host:5432/db` |
 | `API_KEY` | Bearer для всех `/v1/` (кроме webhook'ов) |
 | `RATE_LIMIT_PER_MINUTE` | `0` = выкл; иначе — лимит req/min на ключ |
-| `PUBLIC_BASE_URL` | Базовый URL backend'а для webhook callback fal (`https://your-domain`) |
+| `PUBLIC_BASE_URL` | Базовый URL backend'а (`https://your-domain`): webhook callback fal, канонический домен сайта сервиса (`hreflang`, `public_url`) |
 | `FAL_API_KEY` | Ключ fal.ai (без него `/tracks/generate` → 503) |
 | `FAL_BASE_URL` | По умолчанию `https://queue.fal.run` |
 | `FAL_WEBHOOK_SECRET` | HMAC-секрет для `/v1/webhooks/fal` |
@@ -433,7 +441,7 @@ HTTP → RequestContextMiddleware → RateLimitMiddleware → Router
 ## Production-деплой
 
 Артефакты в `deploy/`:
-- **Nginx** обрывает TLS, проксирует `/v1/`, `/healthz`, `/docs`, `/redoc`, `/openapi.json` в контейнер `api`.
+- **Nginx** обрывает TLS, проксирует `/v1/`, `/healthz`, `/docs`, `/redoc`, `/openapi.json` и страницы сайта `/`, `/privacy`, `/terms`, `/support` в контейнер `api`.
 - **Certbot** — Let's Encrypt + auto-renew.
 - **GitHub Actions** (`.github/workflows/deploy.yml`) — push → build ghcr → ssh deploy.
 
@@ -447,6 +455,9 @@ HTTP → RequestContextMiddleware → RateLimitMiddleware → Router
 app/
   api/v1/music/             routers: beats, samples, tokens, tracks, uploads, webhooks
   api/errors.py             APIError hierarchy + UPPER_CASE codes + envelope handlers
+  api/v1/crm_admin.py       CRM admin API (/v1/admin)
+  api/site.py               публичный сайт сервиса: /, /privacy, /terms, /support
+  crm/                      CRM: service, credentials, site + site_render (v1.12)
   auth/                     ApiKeyResolver (uuid5)
   db/                       async engine/session/enums
   middleware/               request_context (X-Request-Id), rate_limit (token bucket)
@@ -463,7 +474,7 @@ app/
   config.py                 Settings (pydantic-settings)
   deps.py                   FastAPI Depends + bearer + X-User-Id
   main.py                   create_app + lifespan + recovery sweep
-migrations/                 Alembic (0001 init, 0002 seed pricing, 0003 pipeline ext)
+migrations/                 Alembic (0001 init … 0006 crm admin, 0007 crm site)
 tests/
   unit/                     pricing, wallet, subscription_gate, fal_signature
   integration/              auth, error_envelope, catalog, tokens, tracks_*, webhooks_*, uploads

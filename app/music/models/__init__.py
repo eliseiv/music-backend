@@ -3,6 +3,8 @@ from app.music.models.crm import (
     BillingPayment,
     CrmChange,
     CrmSetting,
+    CrmSite,
+    CrmSitePage,
     InstanceCredential,
     ProviderCall,
 )
@@ -34,6 +36,8 @@ __all__ = [
     "BillingPayment",
     "CrmChange",
     "CrmSetting",
+    "CrmSite",
+    "CrmSitePage",
     "InstanceCredential",
     "ProviderCall",
 ]

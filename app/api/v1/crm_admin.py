@@ -1,4 +1,4 @@
-"""CRM Admin API (Broad CRM contract v1 + economics, daily costs, credentials).
+"""CRM Admin API (Broad CRM contract v1 + economics, daily costs, credentials, service site).
 
 Префикс `/v1/admin`, авторизация — заголовок `X-Admin-Key` (= `ADMIN_API_KEY`).
 Ошибки отдаются как `{"detail": ...}`, а не конвертом мобильного API.
@@ -18,6 +18,7 @@ from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.errors import APIError
+from app.crm import site
 from app.crm.credentials import CredentialService
 from app.crm.service import (
     PRODUCT_TOKENS_MAX,
@@ -150,6 +151,7 @@ async def capabilities(credentials: Credentials) -> dict[str, Any]:
         "settings.write",
         "requests.costs",
         "credentials.read",
+        "service_site",
     ]
     if credentials.writable:
         features.append("credentials.write")
@@ -310,3 +312,72 @@ async def daily_costs(
     return await service.daily_costs(
         date_from=date_from, date_to=date_to, limit=limit, offset=offset
     )
+
+
+async def _body(request: Request, limit: int) -> bytes:
+    """Тело, подсчитанное по мере чтения: у chunked-запроса нет Content-Length."""
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            raise HTTPException(status_code=413, detail="Request body exceeds limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _public_base(request: Request) -> str:
+    base = request.app.state.settings.PUBLIC_BASE_URL.strip().rstrip("/")
+    return base or f"https://{request.url.netloc}"
+
+
+_SITE_BODY = {"requestBody": {"required": True, "content": {"application/json": {}}}}
+
+
+@router.get("/site", summary="Сайт сервиса: ревизия и отпечатки страниц")
+async def get_site(request: Request) -> dict[str, Any]:
+    async with request.app.state.sessionmaker() as session:
+        return await site.state(session)
+
+
+@router.put("/site", summary="Опубликовать сайт сервиса", openapi_extra=_SITE_BODY)
+async def put_site(request: Request, actor: Actor = None) -> dict[str, Any]:
+    try:
+        parsed = site.parse_site(await _body(request, site.BODY_LIMIT))
+    except site.SiteError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    async with request.app.state.sessionmaker() as session, session.begin():
+        saved = await site.put(session, parsed, actor)
+    base = _public_base(request)
+    return {
+        "revision": saved.revision,
+        "updated_at": site.iso(saved.updated_at),
+        "pages": [
+            {
+                "page": page.page,
+                "lang": page.lang,
+                "sha256": page.sha256,
+                "public_url": base + site.public_path(page.page, page.lang),
+            }
+            for page in parsed.pages
+        ],
+    }
+
+
+@router.put(
+    "/site/settings",
+    summary="Сменить название и email поддержки сайта",
+    openapi_extra=_SITE_BODY,
+)
+async def put_site_settings(request: Request, actor: Actor = None) -> dict[str, Any]:
+    try:
+        app_name, support_email = site.parse_settings(
+            await _body(request, site.SETTINGS_BODY_LIMIT)
+        )
+    except site.SiteError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    async with request.app.state.sessionmaker() as session, session.begin():
+        saved = await site.put_settings(session, app_name, support_email, actor)
+    if saved is None:
+        raise HTTPException(status_code=409, detail="Site is not published yet")
+    return {"revision": saved.revision, "updated_at": site.iso(saved.updated_at)}

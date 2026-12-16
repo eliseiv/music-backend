@@ -1,18 +1,21 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
     Integer,
     LargeBinary,
     Numeric,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -177,3 +180,41 @@ class ProviderCall(Base):
     next_settle_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+
+class CrmSite(Base):
+    """Сайт сервиса из CRM (admin API v1.12): одна строка, `id = 1`."""
+
+    __tablename__ = "crm_site"
+    __table_args__ = (CheckConstraint("id = 1", name="ck_crm_site_singleton"),)
+
+    id: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    app_name: Mapped[str] = mapped_column(Text, nullable=False)
+    support_email: Mapped[str] = mapped_column(Text, nullable=False)
+    default_language: Mapped[str] = mapped_column(Text, nullable=False)
+    # [{code, name, labels}] в порядке переключателя языков.
+    languages: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    revision: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_by: Mapped[str | None] = mapped_column(Text, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+
+class CrmSitePage(Base):
+    """Страница сайта на одном языке; `content` — Markdown или объект главной."""
+
+    __tablename__ = "crm_site_pages"
+    __table_args__ = (
+        CheckConstraint(
+            "page IN ('home', 'privacy', 'terms', 'support')",
+            name="ck_crm_site_pages_page",
+        ),
+    )
+
+    page: Mapped[str] = mapped_column(Text, primary_key=True)
+    lang: Mapped[str] = mapped_column(Text, primary_key=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    effective_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    content: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    sha256: Mapped[str] = mapped_column(Text, nullable=False)
