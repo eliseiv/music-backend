@@ -54,6 +54,7 @@ class SubscriptionStatus(str, Enum):
 class BillingProvider(str, Enum):
     adapty = "adapty"
     rustore = "rustore"
+    cloudpayments = "cloudpayments"
 
 
 class BillingPlatform(str, Enum):

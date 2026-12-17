@@ -81,7 +81,7 @@ def _definition(credential_id: str) -> credentials.CredentialDef:
 
 def test_relay_credentials_are_declared_with_env_fallbacks(settings) -> None:
     ids = [d.credential_id for d in credentials.CREDENTIALS]
-    assert ids == ["fal.api_key", "analytics.relay_token", "analytics.relay_path"]
+    assert ids[:3] == ["fal.api_key", "analytics.relay_token", "analytics.relay_path"]
     token = _definition(credentials.ANALYTICS_RELAY_TOKEN)
     path = _definition(credentials.ANALYTICS_RELAY_PATH)
     assert token.value_error is None

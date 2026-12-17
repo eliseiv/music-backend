@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import uuid
 from functools import lru_cache
 from typing import Literal
@@ -73,6 +74,25 @@ class Settings(BaseSettings):
     # Одновременных пересылок на процесс (и размер пула соединений к приёму).
     ANALYTICS_RELAY_MAX_INFLIGHT: int = Field(default=16, ge=1)
 
+    # --- CloudPayments через платёжный агрегатор BroadApps (RU-оплата картой, как в Chat Bot) ---
+    # Бэкенд не ходит в CloudPayments напрямую: каталог RUB-цен, страница оплаты, рекуррент и
+    # чеки 54-ФЗ — на стороне BroadApps. APP_ID и API_TOKEN — значения по умолчанию для CRM
+    # (`cloudpayments.app_id` — настройка, `cloudpayments.api_token` — креденшл): запись из CRM
+    # перекрывает их. Пусто → канал выключен: checkout/status/cancel 503, вебхук 500.
+    CLOUDPAYMENTS_API_BASE: str = "https://pay.broadapps.dev/api/v1"
+    CLOUDPAYMENTS_APP_ID: str = ""
+    CLOUDPAYMENTS_API_TOKEN: SecretStr = SecretStr("")
+    # Статусы платежа агрегатора, считающиеся оплатой (CSV, без учёта регистра).
+    CLOUDPAYMENTS_PAID_STATUSES: str = "succeeded"
+    # Начисляются только платежи с paid_at не старше N часов.
+    CLOUDPAYMENTS_PAYMENT_FRESHNESS_HOURS: int = Field(default=72, ge=1)
+    # Колбэков в минуту с одного IP на процесс (публичный endpoint).
+    CLOUDPAYMENTS_WEBHOOK_RATE_LIMIT_PER_IP: int = Field(default=120, ge=1)
+    # JSON {код продукта BroadApps: токены} для кодов, которых нет в `token_products`.
+    CLOUDPAYMENTS_PRODUCT_TOKENS: str = "{}"
+    # Токены за период подписки, когда код не нашёлся ни в каталоге, ни в карте выше.
+    CLOUDPAYMENTS_SUBSCRIPTION_TOKENS_GRANT: int = Field(default=100, ge=0)
+
     MUSIC_MAX_CONCURRENT_GENERATIONS: int = 8
     MUSIC_VOICE_MAX_BYTES: int = 26_214_400  # 25 MiB
     MUSIC_VOICE_ALLOWED_CONTENT_TYPES: str = (
@@ -111,6 +131,34 @@ class Settings(BaseSettings):
         user_id = self.api_user_id
         assert user_id is not None
         return {self.API_KEY: user_id}
+
+    def cloudpayments_paid_statuses(self) -> frozenset[str]:
+        """CSV → множество в нижнем регистре; пусто → `{"succeeded"}`."""
+        parsed = frozenset(
+            s.strip().lower() for s in self.CLOUDPAYMENTS_PAID_STATUSES.split(",") if s.strip()
+        )
+        return parsed or frozenset({"succeeded"})
+
+    def cloudpayments_product_tokens(self) -> dict[str, int]:
+        """`CLOUDPAYMENTS_PRODUCT_TOKENS` → {код в нижнем регистре: токены > 0}.
+
+        Кривой JSON или не объект → `{}`; значения не-int (и bool) и ≤ 0 отбрасываются.
+        """
+        try:
+            parsed = json.loads(self.CLOUDPAYMENTS_PRODUCT_TOKENS or "{}")
+        except ValueError:
+            return {}
+        if not isinstance(parsed, dict):
+            return {}
+        return {
+            key.strip().lower(): value
+            for key, value in parsed.items()
+            if isinstance(key, str)
+            and key.strip()
+            and isinstance(value, int)
+            and not isinstance(value, bool)
+            and value > 0
+        }
 
 
 @lru_cache(maxsize=1)

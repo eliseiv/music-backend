@@ -21,6 +21,8 @@ from app.middleware.rate_limit import RateLimitMiddleware
 from app.middleware.request_context import RequestContextMiddleware
 from app.music.providers.fal.client import FalAiProvider
 from app.music.providers.fal.stub import StubFalProvider
+from app.music.providers.billing.cloudpayments import BroadAppsClient
+from app.music.services.cloudpayments_service import CloudPaymentsService
 from app.music.services.pipeline import Pipeline
 from app.music.services.poller import FalPoller
 from app.music.services.pricing_service import PricingService
@@ -69,6 +71,7 @@ def create_app(
     sessionmaker=None,
     engine=None,
     analytics_transport: httpx.AsyncBaseTransport | None = None,
+    cloudpayments_transport: httpx.AsyncBaseTransport | None = None,
 ) -> FastAPI:
     settings = settings or get_settings()
     setup_logging(settings.LOG_LEVEL)
@@ -90,6 +93,13 @@ def create_app(
         credentials = CredentialService(app.state.sessionmaker, settings)
         app.state.credential_service = credentials
         analytics_relay.bind(credentials)
+        # Оплата картой (BroadApps/CloudPayments): app id и ключ читаются на каждый вызов.
+        app.state.cloudpayments_service = CloudPaymentsService(
+            app.state.sessionmaker,
+            settings,
+            credentials=credentials,
+            client=BroadAppsClient(transport=cloudpayments_transport),
+        )
 
         fal = (fal_factory or _default_fal_factory)(settings)
         app.state.fal_provider = fal
@@ -253,6 +263,14 @@ def create_app(
                     "Загрузка голосового референса (multipart) в fal "
                     "storage. Возвращает `voiceUrl`, который потом "
                     "подставляется в `POST /v1/tracks/generate`."
+                ),
+            },
+            {
+                "name": "Оплата картой (CloudPayments)",
+                "description": (
+                    "RU-оплата картой через платёжный агрегатор BroadApps (CloudPayments): "
+                    "ссылка на оплату, статус платежа, отмена автопродления и колбэк "
+                    "агрегатора. Без UUID и API KEY CloudPayments (CRM или .env) — `503`."
                 ),
             },
             {

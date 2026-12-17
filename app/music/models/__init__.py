@@ -1,4 +1,5 @@
 from app.music.models.beat import Beat
+from app.music.models.cloudpayments import CloudPaymentsCheckout
 from app.music.models.crm import (
     BillingPayment,
     CrmChange,
@@ -40,4 +41,5 @@ __all__ = [
     "CrmSitePage",
     "InstanceCredential",
     "ProviderCall",
+    "CloudPaymentsCheckout",
 ]

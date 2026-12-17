@@ -1,4 +1,4 @@
-"""Миграции CRM: 0006 переносит историю как «не измерено», 0007 — сайт; downgrade работает."""
+"""Миграции: 0006 — история как «не измерено», 0007 — сайт, 0008 — CloudPayments; downgrade."""
 from __future__ import annotations
 
 import os
@@ -184,6 +184,73 @@ async def test_migration_0007_site_up_and_down(settings, engine):
         async with db.connect() as conn:
             assert await conn.scalar(text(site_tables)) == 2
             assert await conn.scalar(text("SELECT count(*) FROM crm_site")) == 0
+    finally:
+        await db.dispose()
+        async with engine.connect() as conn:
+            autocommit = await conn.execution_options(isolation_level="AUTOCOMMIT")
+            await autocommit.execute(text(f'DROP DATABASE "{name}" WITH (FORCE)'))
+
+
+async def test_migration_0008_cloudpayments_up_down_up(settings, engine):
+    name = f"mig_{uuid.uuid4().hex[:12]}"
+    async with engine.connect() as conn:
+        autocommit = await conn.execution_options(isolation_level="AUTOCOMMIT")
+        await autocommit.execute(text(f'CREATE DATABASE "{name}"'))
+    url = make_url(settings.DATABASE_URL).set(database=name)
+    url_str = url.render_as_string(hide_password=False)
+    db = create_async_engine(url)
+    try:
+        _alembic(url_str, "upgrade", "0008")
+        async with db.begin() as conn:
+            user = await conn.scalar(
+                text("INSERT INTO music_users (external_id) VALUES ('cp') RETURNING id")
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO subscription_state (user_id, status, provider) "
+                    "VALUES (:u, 'active', 'cloudpayments')"
+                ),
+                {"u": user},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO billing_payments (user_id, provider, kind, ref_key, amount, "
+                    "currency, occurred_at) VALUES (:u, 'cloudpayments', 'one_time', "
+                    "'cloudpayments:p1', 799.00, 'RUB', now())"
+                ),
+                {"u": user},
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO cloudpayments_checkouts (payment_id, user_id, product_id) "
+                    "VALUES ('link-1', :u, 'week')"
+                ),
+                {"u": user},
+            )
+
+        _alembic(url_str, "downgrade", "0007")
+        async with db.connect() as conn:
+            assert await conn.scalar(text("SELECT provider FROM subscription_state")) is None
+            labels = (
+                await conn.execute(
+                    text(
+                        "SELECT e.enumlabel FROM pg_enum e JOIN pg_type t ON t.oid = e.enumtypid "
+                        "WHERE t.typname = 'billing_provider' ORDER BY e.enumsortorder"
+                    )
+                )
+            ).scalars().all()
+            assert labels == ["adapty", "rustore"]
+            assert await conn.scalar(text("SELECT count(*) FROM billing_payments")) == 1
+            assert await conn.scalar(
+                text("SELECT to_regclass('cloudpayments_checkouts') IS NULL")
+            )
+
+        _alembic(url_str, "upgrade", "head")
+        async with db.begin() as conn:
+            await conn.execute(
+                text("UPDATE subscription_state SET provider = 'cloudpayments'")
+            )
+            assert await conn.scalar(text("SELECT count(*) FROM cloudpayments_checkouts")) == 0
     finally:
         await db.dispose()
         async with engine.connect() as conn:

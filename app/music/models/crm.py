@@ -103,6 +103,10 @@ class BillingPayment(Base):
     product_external_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
     ref_key: Mapped[str] = mapped_column(String(255), nullable=False)
     amount_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 4), nullable=True)
+    # Сумма в валюте платежа, когда она не USD (CloudPayments: рубли из сверки агрегатора).
+    # В выручку USD не входит; CRM показывает её в списке платежей.
+    amount: Mapped[Decimal | None] = mapped_column(Numeric(12, 2), nullable=True)
+    currency: Mapped[str | None] = mapped_column(String(3), nullable=True)
     occurred_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False
     )

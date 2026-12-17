@@ -115,6 +115,10 @@ camelCase JSON, например `POST /v1/tracks/generate`:
 | `POST /v1/webhooks/fal` | Финализация stage-by-stage пайплайна |
 | `POST /v1/webhooks/billing/adapty` | События Adapty (5 типов) |
 | `POST /v1/webhooks/billing/rf` | События RuStore (5 типов) |
+| `POST /v1/billing/cloudpayments/checkout` | Ссылка на оплату картой (BroadApps / CloudPayments) |
+| `GET /v1/billing/cloudpayments/payments/{paymentId}` | Статус оплаты; оплаченное, но не начисленное начисляется |
+| `POST /v1/billing/cloudpayments/cancel` | Отмена автопродления RU-подписки |
+| `POST /v1/billing/cloudpayments/webhook` | Колбэк агрегатора (публичный, проверка через API агрегатора) |
 
 ---
 
@@ -298,7 +302,7 @@ Capture после fal: `required_tokens_for_capture(rule, actual_duration_secon
 |---|---|---|
 | GET | `/capabilities` | фичи: `products.read/write_tokens/write_archived/create/delete`, `pricing.read/write_tokens`, `settings.write`, `requests.costs`, `credentials.read`, `credentials.write` (при заданном `KMS_LOCAL_MASTER_KEY`), `service_site`, `analytics_relay` (пересылка аналитики включена и её путь не занят маршрутом) |
 | GET | `/users`, `/users/{id}`, `/stats` | пользователи `music_users` (`external_id` = `X-User-Id`), баланс, подписка |
-| GET | `/users/{id}/payments` | платежи из биллинг-вебхуков (`billing_payments`); сумма — `price_usd` события Adapty, иначе `null` |
+| GET | `/users/{id}/payments` | платежи из биллинг-вебхуков (`billing_payments`); сумма — `price_usd` события Adapty (USD), у CloudPayments — сумма платежа в его валюте (RUB), иначе `null` |
 | GET | `/users/{id}/requests` | генерации (`jobs`): `tokens_spent`, `provider_cost_usd` (сумма вызовов fal по job'у, `null` — если хоть один не измерен), `refunded` |
 | POST | `/users/{id}/tokens` | начисление/списание; не идемпотентно; уход в минус → 400 |
 | POST | `/users/{id}/subscription` | выдача подписки; идемпотентно по `grant_id` |
@@ -335,6 +339,21 @@ relay_unavailable`, `Retry-After: 30`. IP клиента — первый спр
 Вебхук Adapty: `POST /v1/billing/adapty/webhook` (путь по соглашению CRM) — алиас
 прежнего `POST /v1/webhooks/billing/adapty`, тот же `ADAPTY_WEBHOOK_SECRET`.
 
+### Оплата картой: CloudPayments через агрегатор BroadApps
+
+Как в Chat Bot: бэкенд не ходит в CloudPayments и не проверяет HMAC — всё через
+`CLOUDPAYMENTS_API_BASE` (BroadApps) с Bearer-ключом приложения. Колбэк
+`POST /v1/billing/cloudpayments/webhook` — только триггер (`Status=Completed`,
+`OperationType=Payment`, пользователь — `AccountId` или `Data.user_id`); начисление идёт после
+`GET /users/{id}/payments` нашим ключом: статус из `CLOUDPAYMENTS_PAID_STATUSES`, `paid_at` не
+старше `CLOUDPAYMENTS_PAYMENT_FRESHNESS_HOURS`. Код продукта BroadApps сопоставляется с
+`token_products.external_product_id` (как у Adapty), затем `CLOUDPAYMENTS_PRODUCT_TOKENS`; подписка
+продлевается на период из кода (day/week/month/year, иначе 30 дней) и никогда не укорачивает
+более длинную действующую. Журнал — `billing_payments` (`provider = cloudpayments`, сумма и
+валюта платежа), ledger-ключ `cp-txn:{payment_id}`. Ключ и UUID задаются из CRM: креденшл
+`cloudpayments.api_token` и настройка `cloudpayments.app_id` (поверх `.env`); без них
+checkout/status/cancel → `503 cloudpayments_checkout_not_configured`, вебхук → `500`.
+
 ### Себестоимость вызовов fal
 
 Каждый платный вызов fal пишется строкой `provider_calls` (эндпоинт, стадия, исход,
@@ -369,6 +388,11 @@ relay_unavailable`, `Retry-After: 30`. IP клиента — первый спр
 | `FAL_MUSIC_MODEL` / `FAL_REFINE_MODEL` / `FAL_SPEECH_MODEL` | Имена моделей |
 | `ADAPTY_WEBHOOK_SECRET` | Bearer Adapty в `Authorization` |
 | `RF_BILLING_WEBHOOK_SECRET` | HMAC-секрет RuStore |
+| `CLOUDPAYMENTS_API_BASE` | API агрегатора BroadApps (`https://pay.broadapps.dev/api/v1`) |
+| `CLOUDPAYMENTS_APP_ID` / `CLOUDPAYMENTS_API_TOKEN` | Запасные значения настройки `cloudpayments.app_id` / креденшла `cloudpayments.api_token`; пусто — оплата картой выключена |
+| `CLOUDPAYMENTS_PAID_STATUSES` / `CLOUDPAYMENTS_PAYMENT_FRESHNESS_HOURS` | Статусы оплаты (`succeeded`) / окно свежести платежа (72 ч) |
+| `CLOUDPAYMENTS_WEBHOOK_RATE_LIMIT_PER_IP` | Колбэков с IP в минуту (120) |
+| `CLOUDPAYMENTS_PRODUCT_TOKENS` / `CLOUDPAYMENTS_SUBSCRIPTION_TOKENS_GRANT` | JSON {код: токены} для кодов вне `token_products` / токены подписки по умолчанию (100) |
 | `MUSIC_URL_CHECK_ENABLED` | HEAD-проверка sample/voice URL; `false` для dev |
 | `MUSIC_URL_CHECK_TIMEOUT_SECONDS` | Таймаут одной HEAD (3.0 default) |
 | `MUSIC_VOICE_MAX_BYTES` | Лимит голосового файла (25 MiB) |

@@ -394,6 +394,7 @@ async def test_credentials(app_client) -> None:
         "fal.api_key",
         "analytics.relay_token",
         "analytics.relay_path",
+        "cloudpayments.api_token",
     ]
     for item in items:
         crm_credential_item(item)

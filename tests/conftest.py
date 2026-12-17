@@ -86,8 +86,8 @@ async def _truncate_music(engine: AsyncEngine):
     yield
     async with engine.begin() as conn:
         await conn.exec_driver_sql(
-            "TRUNCATE TABLE provider_calls, billing_payments, crm_settings, "
-            "crm_changes, instance_credentials, crm_site, crm_site_pages, "
+            "TRUNCATE TABLE cloudpayments_checkouts, provider_calls, billing_payments, "
+            "crm_settings, crm_changes, instance_credentials, crm_site, crm_site_pages, "
             "job_stage_log, tracks, jobs, token_ledger, "
             "token_wallets, subscription_state, processed_webhooks, "
             "samples, beats, token_products, pricing_rules, "

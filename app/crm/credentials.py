@@ -34,6 +34,7 @@ logger = logging.getLogger(__name__)
 FAL_KEY_CREDENTIAL = "fal.api_key"
 ANALYTICS_RELAY_TOKEN = "analytics.relay_token"
 ANALYTICS_RELAY_PATH = "analytics.relay_path"
+CLOUDPAYMENTS_API_TOKEN = "cloudpayments.api_token"
 CREDENTIAL_MAX_LENGTH = 4096
 
 _NONCE_BYTES = 12
@@ -111,6 +112,17 @@ CREDENTIALS: tuple[CredentialDef, ...] = (
         ),
         default=lambda s: s.ANALYTICS_RELAY_PATH,
         value_error=relay_path_error,
+    ),
+    CredentialDef(
+        credential_id=CLOUDPAYMENTS_API_TOKEN,
+        group="CloudPayments",
+        label="API KEY CloudPayments",
+        description=(
+            "Bearer-ключ приложения в платёжном агрегаторе BroadApps: ссылки на оплату картой, "
+            "проверка платежей из колбэка, отмена автопродления. Оплата доступна, когда заданы "
+            "и он, и UUID CloudPayments. Пустое значение выключает её."
+        ),
+        default=lambda s: s.CLOUDPAYMENTS_API_TOKEN.get_secret_value(),
     ),
 )
 _REGISTRY: dict[str, CredentialDef] = {d.credential_id: d for d in CREDENTIALS}

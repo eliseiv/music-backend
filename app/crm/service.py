@@ -235,7 +235,8 @@ class CrmAdminService:
             users_sql += " WHERE " + " AND ".join(user_conditions)
         money_sql = (
             "SELECT coalesce(sum(amount_usd), 0) AS amount, "
-            "count(*) FILTER (WHERE amount_usd IS NULL) AS unknown FROM billing_payments"
+            "count(*) FILTER (WHERE amount_usd IS NULL AND amount IS NULL) AS unknown "
+            "FROM billing_payments"
         )
         if payment_conditions:
             money_sql += " WHERE " + " AND ".join(payment_conditions)
@@ -246,7 +247,8 @@ class CrmAdminService:
             "users_total": int(users["users_total"]),
             "paid_users": int(users["paid_users"]),
             # Сумма платежей с известной суммой; платежи без суммы (до появления
-            # учёта и события без price_usd) в неё не входят.
+            # учёта и события без price_usd) в неё не входят. Платежи в другой валюте
+            # (рубли CloudPayments) сумма известна, но в USD-выручку они не входят.
             "payments_sum_usd": float(money["amount"]),
             "payments_sum_usd_complete": money["unknown"] == 0,
         }
@@ -286,7 +288,7 @@ class CrmAdminService:
             payments = (
                 await session.execute(
                     text(
-                        "SELECT amount_usd, provider, occurred_at FROM billing_payments "
+                        "SELECT amount_usd, amount, provider, occurred_at FROM billing_payments "
                         "WHERE user_id = :id ORDER BY occurred_at DESC, id DESC"
                     ),
                     {"id": user_id},
@@ -313,12 +315,16 @@ class CrmAdminService:
                     )
                 ).scalar_one_or_none()
         revenue = None
-        if all(p["amount_usd"] is not None for p in payments) and all(
-            c["calls"] == c["costed"] for c in costs
-        ):
+        # Платёж в другой валюте (рубли CloudPayments) сумму не скрывает, но в USD-доход
+        # не входит: курса у сервиса нет.
+        if all(
+            p["amount_usd"] is not None or p["amount"] is not None for p in payments
+        ) and all(c["calls"] == c["costed"] for c in costs):
             providers = {str(c["provider"]): float(c["spend"]) for c in costs}
             revenue = {
-                "income_usd": float(sum(p["amount_usd"] for p in payments)),
+                "income_usd": float(
+                    sum(p["amount_usd"] for p in payments if p["amount_usd"] is not None)
+                ),
                 "api_cost_usd": float(sum(providers.values())),
                 "providers": providers,
             }
@@ -352,8 +358,9 @@ class CrmAdminService:
             "SELECT CASE WHEN b.kind = 'refund' THEN 'Refund: ' ELSE '' END || "
             "coalesce(tp.name, b.product_external_id, b.kind) AS title, "
             "b.provider || ' / ' || b.kind AS description, "
-            "b.amount_usd AS amount, "
-            "CASE WHEN b.amount_usd IS NOT NULL THEN 'USD' END AS currency, "
+            "coalesce(b.amount_usd, b.amount) AS amount, "
+            "CASE WHEN b.amount_usd IS NOT NULL THEN 'USD' "
+            "WHEN b.amount IS NOT NULL THEN b.currency END AS currency, "
             "'success' AS status, b.occurred_at "
             "FROM billing_payments b LEFT JOIN LATERAL ("
             "SELECT coalesce(name, code) AS name FROM token_products "
@@ -814,6 +821,8 @@ class CrmAdminService:
         if definition.readonly:
             raise _bad("Setting is read-only")
         value = data["value"]
+        if definition.type == "string" and isinstance(value, str):
+            value = value.strip()
         problem = runtime.validate(definition, value, self._settings)
         if problem is not None:
             raise _bad(problem)

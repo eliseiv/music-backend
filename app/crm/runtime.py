@@ -20,6 +20,8 @@ from app.music.services.provider_costs import ANY_LLM_MODELS
 
 FAL_LLM_MODEL = "fal_llm_model"
 MUSIC_URL_CHECK_ENABLED = "music_url_check_enabled"
+CLOUDPAYMENTS_APP_ID = "cloudpayments.app_id"
+CLOUDPAYMENTS_APP_ID_MAX_LENGTH = 128
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,7 @@ class SettingDef:
     description: str
     default: Callable[[Settings], Any]
     readonly: bool = False
+    max_length: int | None = None
 
 
 SETTINGS: tuple[SettingDef, ...] = (
@@ -52,6 +55,20 @@ SETTINGS: tuple[SettingDef, ...] = (
         group="Генерация",
         description="HEAD-проверка всех URL запроса перед резервом токенов.",
         default=lambda s: s.MUSIC_URL_CHECK_ENABLED,
+    ),
+    SettingDef(
+        setting_id=CLOUDPAYMENTS_APP_ID,
+        type="string",
+        label="UUID CloudPayments",
+        group="CloudPayments",
+        description=(
+            "Идентификатор приложения (app_id) в платёжном агрегаторе BroadApps. Оплата картой "
+            "доступна, когда заданы и он, и API KEY CloudPayments. Пустое значение выключает её. "
+            "Callback URL для приложения BroadApps: "
+            "https://<домен сервиса>/v1/billing/cloudpayments/webhook."
+        ),
+        default=lambda s: s.CLOUDPAYMENTS_APP_ID,
+        max_length=CLOUDPAYMENTS_APP_ID_MAX_LENGTH,
     ),
     SettingDef(
         setting_id="fal_music_model",
@@ -100,6 +117,12 @@ def validate(definition: SettingDef, value: Any, settings: Settings) -> str | No
     """Текст отказа или None."""
     if definition.type == "bool":
         return None if isinstance(value, bool) else "Expected true or false"
+    if definition.type == "string" and not definition.readonly:
+        if not isinstance(value, str):
+            return "Expected a string"
+        if definition.max_length is not None and len(value) > definition.max_length:
+            return f"Value is longer than {definition.max_length} characters"
+        return None
     if definition.setting_id == FAL_LLM_MODEL:
         if not isinstance(value, str) or value not in llm_model_options(settings):
             return "Unknown model"
@@ -153,6 +176,8 @@ def describe(
         "readonly": definition.readonly,
         "updated_at": updated_at,
     }
+    if definition.max_length is not None:
+        item["constraints"] = {"max_length": definition.max_length}
     if definition.setting_id == FAL_LLM_MODEL:
         item["options"] = [
             {"value": model, "label": model} for model in llm_model_options(settings)
